@@ -66,3 +66,16 @@ cnn:
 uncertainty:
   interval_level: 0.95    # nominal coverage of prediction intervals
   ensemble_size: 5        # number of networks in the deep ensemble [3]
+
+# Gaussian process on the Severson features [1] (scripts/run_uncertainty.py). Kernel:
+# amplitude * RBF + white noise, on standardized features and standardized log10 cycle
+# life. Every kernel hyperparameter is fit by maximizing the marginal likelihood on the
+# train split; the values below are only starting points and bounds.
+gaussian_process:
+  feature_sets: [variance, discharge, full]
+  ard: true                             # one RBF length scale per feature (false: one shared)
+  n_restarts: 10                        # extra optimizer runs from random starting hyperparameters
+  amplitude_bounds: [0.01, 100.0]
+  length_scale_bounds: [0.01, 1000.0]   # standardized features; at the top a feature is switched off
+  noise_level: 0.1                      # white-noise variance, as a fraction of the target variance
+  noise_level_bounds: [1.0e-4, 1.0]

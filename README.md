@@ -24,12 +24,12 @@ Severson et al. (2019). The full proposal is in [reports/proposal.pdf](reports/p
 │   ├── train_baselines.py      elastic net / random forest / gradient boosting
 │   ├── plot_baselines.py       result figures -> results/figures/
 │   ├── train_cnn.py            1D CNN on delta Q(V) curves (prototype)
-│   └── run_uncertainty.py      Gaussian process vs deep ensembles (to implement)
+│   └── run_uncertainty.py      prediction intervals: Gaussian process (deep ensemble to implement)
 ├── src/battery_ml/             importable package used by scripts and notebooks
 │   ├── config.py
 │   ├── data/                   loader.py (h5py reader + cleaning), splits.py
 │   ├── features/               severson.py (variance/discharge/full), curves.py
-│   ├── models/                 baselines.py, cnn.py, gaussian_process.py, deep_ensemble.py
+│   ├── models/                 baselines.py, cnn.py, gaussian_process.py, deep_ensemble.py, intervals.py
 │   └── evaluation/             metrics.py (RMSE, MAPE, interval coverage/width), plots.py
 └── tests/                      pytest suite (runs on synthetic data, no download needed)
 ```
@@ -65,6 +65,8 @@ the other dependencies, so the notebook only runs `pip install -e .`.
 2. **Cell 2 (first session only)** downloads the raw data (8.3 GB) to the Colab disk and runs
    `scripts/preprocess.py`. Once `cells.pkl` is on Drive, it skips itself.
 3. **Cell 3** runs the baselines.
+4. **Cell 4** trains the 1D CNN.
+5. **Cell 5** fits the Gaussian process and scores its prediction intervals.
 
 Edit code on your own machine and push. Cell 1 pulls the latest commit.
 
@@ -93,8 +95,16 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    Scores go to `results/metrics/cnn.csv` (or `cnn_<feature-set>.csv`), with per-cell
    predictions, a per-epoch loss history, and checkpoints in `results/models/`. The
    settings are under `cnn:` in `configs/default.yaml`.
-5. **Uncertainty**: implement `gaussian_process.py` and `deep_ensemble.py`, then run
-   `scripts/run_uncertainty.py`.
+5. **Uncertainty.** A Gaussian process on each Severson feature set, with 95% prediction
+   intervals:
+   ```powershell
+   python scripts/run_uncertainty.py --windows 100
+   python scripts/run_uncertainty.py --windows 100 50 --feature-sets variance full
+   ```
+   Scores (RMSE, MAPE, interval coverage and width) go to `results/metrics/gp_<feature-set>.csv`,
+   with per-cell intervals in `..._predictions.csv` and the fitted kernel in `..._kernel.csv`.
+   The settings are under `gaussian_process:` in `configs/default.yaml`. The deep ensemble
+   (`deep_ensemble.py`) is still a stub.
 
 ## Mapping to the proposal
 
@@ -106,7 +116,7 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
 | 1. Elastic net, random forest, gradient boosting | `models/baselines.py`, `scripts/train_baselines.py` | ready |
 | 2. 1D CNN on Q(V) curves | `models/cnn.py`, `scripts/train_cnn.py` | prototype |
 | 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml` | ready for baselines |
-| 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py` | stub |
+| 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py`, `scripts/run_uncertainty.py` | GP ready; deep ensemble stub |
 | RMSE, MAPE, interval coverage and width | `evaluation/metrics.py` | ready |
 
 ## Notes

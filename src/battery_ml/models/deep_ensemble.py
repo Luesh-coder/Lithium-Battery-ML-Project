@@ -5,6 +5,7 @@ outputs a mean and a variance and is trained with the Gaussian negative log-like
 (torch.nn.GaussianNLLLoss). Combine the members as a uniform Gaussian mixture:
     mu  = mean_m(mu_m)
     var = mean_m(var_m + mu_m**2) - mu**2
+and turn (mu, sqrt(var)) into an interval in cycles with models.intervals.gaussian_interval.
 """
 
 
