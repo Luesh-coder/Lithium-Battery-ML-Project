@@ -55,23 +55,24 @@ def clean_qd(qd, window=QD_GLITCH_WINDOW, tolerance=QD_GLITCH_TOLERANCE):
     return np.where(glitch, median, qd), glitch
 
 
-def _qd_upto(cell, last):
-    """Cycles 1..last and their cleaned QD. Only these cycles are used, as they would be
-    known right after cycle `last`, so no later cycle leaks into the features."""
+def _qd_window(cell, last):
+    """Cycles 2..last and their raw QD: the cycles every QD feature uses, and the only ones
+    clean_qd sees. Cycle 1 is left out because batch 1 logs it as 0 Ah (its curve row is NaN),
+    which would otherwise sit in the neighbor median of cycles 2 and 3. Cycles after `last`
+    are left out so nothing from after the window leaks into the features."""
     s = cell["summary"]
-    keep = s["cycle"] <= last
-    return s["cycle"][keep], clean_qd(s["QD"][keep])[0]
+    keep = (s["cycle"] >= 2) & (s["cycle"] <= last)
+    return s["cycle"][keep], s["QD"][keep]
 
 
 def qd_glitches(cells, last, cell_ids=None):
-    """Every QD value clean_qd replaces in cycles 1..last: cell_id, cycle, qd, replaced_with."""
+    """Every QD value clean_qd replaces in cycles 2..last: cell_id, cycle, qd, replaced_with."""
     rows = []
     for cid in cell_ids if cell_ids is not None else cells:
-        s = cells[cid]["summary"]
-        keep = s["cycle"] <= last
-        cleaned, glitch = clean_qd(s["QD"][keep])
-        for cycle, raw, new in zip(s["cycle"][keep][glitch], s["QD"][keep][glitch], cleaned[glitch]):
-            rows.append({"cell_id": cid, "cycle": int(cycle), "qd": float(raw), "replaced_with": float(new)})
+        cycles, raw = _qd_window(cells[cid], last)
+        cleaned, glitch = clean_qd(raw)
+        for cycle, qd, new in zip(cycles[glitch], raw[glitch], cleaned[glitch]):
+            rows.append({"cell_id": cid, "cycle": int(cycle), "qd": float(qd), "replaced_with": float(new)})
     return pd.DataFrame(rows, columns=["cell_id", "cycle", "qd", "replaced_with"])
 
 
@@ -100,11 +101,11 @@ def cell_features(cell, feature_set, ref, last):
     if feature_set == "variance":
         return feats
 
-    qd_cycles, qd = _qd_upto(cell, last)
+    qd_cycles, qd = _qd_window(cell, last)
+    qd = clean_qd(qd)[0]
     if not np.any(qd_cycles == 2):
         raise ValueError("no summary value for QD at cycle 2")
     qd2 = qd[qd_cycles == 2][0]
-    qd_cycles, qd = qd_cycles[qd_cycles >= 2], qd[qd_cycles >= 2]  # cycles 2..last
     feats["log_min_dq"] = _log_abs(np.min(dq))
     feats["qd_cycle2"] = qd2
 

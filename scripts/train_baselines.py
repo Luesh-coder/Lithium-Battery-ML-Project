@@ -38,7 +38,7 @@ def main():
     if feature_set != "variance":
         last = max(cfg["windows"][w]["last"] for w in windows)
         glitches = qd_glitches(cells, last)
-        print(f"QD logging glitches replaced in cycles 1..{last} (features.clean_qd): {len(glitches)}")
+        print(f"QD logging glitches replaced in cycles 2..{last} (features.clean_qd): {len(glitches)}")
         if len(glitches):
             print(glitches.round(4).to_string(index=False))
 

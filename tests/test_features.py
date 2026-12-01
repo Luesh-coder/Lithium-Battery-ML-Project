@@ -88,3 +88,28 @@ def test_qd_features_ignore_a_glitch_and_later_cycles(cells):
     report = qd_glitches({"glitched": glitched}, last=100)
     assert report[["cell_id", "cycle"]].values.tolist() == [["glitched", 40]]
     assert report["qd"].iloc[0] == pytest.approx(2.884)
+
+
+def test_qd_cycle_1_is_left_out(cells):
+    """Batch 1 logs QD = 0 Ah at cycle 1. No feature uses cycle 1, so it is not reported as a
+    glitch, and it can't drag down the neighbor median that checks cycle 2."""
+    clean = cells["b1c0"]
+
+    def with_qd(edit):
+        qd = clean["summary"]["QD"].copy()
+        edit(qd)
+        return {**clean, "summary": {**clean["summary"], "QD": qd}}
+
+    zero = with_qd(lambda qd: qd.__setitem__(0, 0.0))
+    assert qd_glitches({"zero": zero}, last=100).empty
+    for feature_set in ("discharge", "full"):
+        X, _ = build_feature_table({"clean": clean, "zero": zero}, ["clean", "zero"], feature_set, 10, 100)
+        np.testing.assert_allclose(X.loc["zero"], X.loc["clean"], rtol=1e-9)
+
+    # a cycle-2 dropout 6% low: with the 0 Ah cycle 1 among its neighbors it would be missed
+    def zero_and_dropout(qd):
+        qd[0] = 0.0
+        qd[1] *= 0.94
+
+    report = qd_glitches({"dropout": with_qd(zero_and_dropout)}, last=100)
+    assert report[["cell_id", "cycle"]].values.tolist() == [["dropout", 2]]

@@ -173,8 +173,9 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
   (primary test) has a one-cycle logging spike (1.54 Ah at cycle 12 and 2.88 Ah at cycle
   40, against about 1.07 Ah). Left in, it sets `qd_max_minus_cycle2` and tilts the fade fit.
   Before any QD feature is computed, `features.clean_qd` replaces each cycle that is more than
-  5% away from the median of its 4 neighbors with that median, using only cycles up to the
-  window's last cycle. `train_baselines.py` lists every value it replaced.
+  5% away from the median of its 4 neighbors with that median. It sees only cycles 2 to the
+  window's last cycle, the ones the features use (batch 1 logs cycle 1 as 0 Ah).
+  `train_baselines.py` lists every value it replaced.
 - **Repeatability.** CNN training uses deterministic GPU kernels, so a seed gives the same
   network on the same GPU and software. The deep ensemble is trained 3 times with different
   seeds (`deep_ensemble.repeats`), and `deep_ensemble_<set>_repeats.csv` gives the
