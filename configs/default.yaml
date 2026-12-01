@@ -73,6 +73,8 @@ uncertainty:
 # seed + m, which also changes the training cells it holds out for early stopping.
 deep_ensemble:
   feature_sets: [variance, discharge, full]   # Severson features in each CNN's dense head, as for the GP; none = curves only
+  refit: true   # early stopping only picks the epoch count (median of the members' best epochs); each member is
+                # then retrained on all training cells for that long. false: members keep their early-stopped weights
   training:                                   # overrides of cnn.training for the members
     loss: gaussian_nll
 

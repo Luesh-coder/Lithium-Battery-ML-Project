@@ -122,9 +122,12 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    The deep ensemble [3] trains 5 CNNs (`uncertainty.ensemble_size`) on the ΔQ(V) curves, each
    with a Severson feature set in its dense head, a mean and a variance output, and the
    Gaussian NLL loss. Each member has its own seed, so each holds out different training
-   cells for early stopping. It predicts the mixture of the members' Gaussians and returns
-   the same `(mu, sigma)` as the GP (`predict_gaussian`), so `score_gaussian` scores both the
-   same way and `plot_uncertainty.py` puts them side by side, a row per method:
+   cells for early stopping. That first round only picks the training length, the median of
+   the members' best epochs. Every member is then retrained on all training cells for that
+   many epochs (`deep_ensemble.refit`), so no member is stuck with an unlucky fold. It
+   predicts the mixture of the members' Gaussians and returns the same `(mu, sigma)` as the
+   GP (`predict_gaussian`), so `score_gaussian` scores both the same way and
+   `plot_uncertainty.py` puts them side by side, a row per method:
    ```powershell
    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble
    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble --feature-sets none   # curves only

@@ -82,6 +82,6 @@ def test_uncertainty_figures_render_and_save(uncertainty_predictions, tmp_path):
 
 def test_uncertainty_labels():
     assert uncertainty_label("gp_full") == "GP, full features"
-    assert uncertainty_label("deep_ensemble_full") == "Deep ensemble, curves + full"
-    assert uncertainty_label("deep_ensemble_curves") == "Deep ensemble, curves only"
+    assert uncertainty_label("deep_ensemble_full") == "Ensemble, curves + full"
+    assert uncertainty_label("deep_ensemble_curves") == "Ensemble, curves only"
     assert uncertainty_label("something_else") == "something_else"

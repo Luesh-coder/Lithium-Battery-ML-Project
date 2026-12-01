@@ -37,7 +37,8 @@ MODEL_LABELS = {
     "gradient_boosting": "Gradient boosting",
 }
 METRIC_LABELS = {"rmse": "RMSE (cycles)", "mape": "MAPE (%)"}
-UNCERTAINTY_METHODS = {"gp": "GP", "deep_ensemble": "Deep ensemble"}
+UNCERTAINTY_METHODS = {"gp": "GP", "deep_ensemble": "Ensemble"}  # panel titles; "Deep ensemble" is too long
+INTERVAL_AXIS_MARGIN = 2.5  # interval plots span observed cycle life / 2.5 to x 2.5
 CALIBRATION_LEVELS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95)
 TEST_SPLITS = ("primary_test", "secondary_test")
 
@@ -289,28 +290,42 @@ def _label_outer(grid, xlabel, ylabel):
         lowest.tick_params(labelbottom=True)
 
 
-def _label_cells(ax, cells, gap_pt=9, leader_pt=3):
+def _free_height(placed, x, y, step, gap_pt, width_pt):
+    """Nearest height from y, moving by `step` (-1 down, +1 up), where a label at x clears the
+    labels already placed: (x, y) pairs closer than width_pt across or gap_pt up and down."""
+    while True:
+        hits = [py for px, py in placed if abs(x - px) < width_pt and abs(y - py) < gap_pt]
+        if not hits:
+            return y
+        y = min(hits) - gap_pt if step < 0 else max(hits) + gap_pt
+
+
+def _label_cells(ax, cells, gap_pt=9, width_pt=36, leader_pt=3):
     """Label each cell's median by id, on the side away from its interval (right when the cell
-    outlived it). Labels on the same side that would overlap are pushed apart vertically, and
-    a label moved more than `leader_pt` gets a thin line to its point.
+    outlived it). A label that would overlap one on the same side moves down, or up when that
+    would leave the axes, and gets a thin line to its point if it moved more than `leader_pt`.
 
     Spacing is in points on the page, so call this once the layout is final
     (Figure.draw_without_rendering); before that the axes have a different size.
     """
     pt_per_px = 72 / ax.figure.dpi
+    floor = ax.get_window_extent().y0 * pt_per_px + 4
+    leader = {"arrowstyle": "-", "color": INK_MUTED, "lw": 0.6, "shrinkA": 1, "shrinkB": 4}
     for right in (True, False):
         side = cells[(cells["cycle_life"] > cells["upper"]) == right]
-        ys = ax.transData.transform(side[["cycle_life", "predicted"]].to_numpy(dtype=float))[:, 1] * pt_per_px
-        placed = None
-        for i in np.argsort(-ys, kind="stable"):
-            row, y = side.iloc[i], ys[i]
-            target = y if placed is None else min(y, placed - gap_pt)
-            placed = target
-            leader = {"arrowstyle": "-", "color": INK_MUTED, "lw": 0.6, "shrinkA": 1, "shrinkB": 4}
+        xy = ax.transData.transform(side[["cycle_life", "predicted"]].to_numpy(dtype=float)) * pt_per_px
+        placed = []
+        for i in np.argsort(-xy[:, 1], kind="stable"):
+            x, y = xy[i]
+            target = _free_height(placed, x, y, -1, gap_pt, width_pt)
+            if target < floor:
+                target = _free_height(placed, x, max(y, floor), +1, gap_pt, width_pt)
+            placed.append((x, target))
+            row = side.iloc[i]
             label = ax.annotate(side.index[i], (row["cycle_life"], row["predicted"]), xytext=(9 if right else -9,
                                 target - y), textcoords="offset points", ha="left" if right else "right",
                                 va="center", fontsize=7, color=INK_SECONDARY, zorder=7,
-                                arrowprops=leader if y - target > leader_pt else None,
+                                arrowprops=leader if abs(target - y) > leader_pt else None,
                                 path_effects=[patheffects.withStroke(linewidth=2.5, foreground=SURFACE)])
             label.set_in_layout(False)  # labels must not move the axes they were spaced for
 
@@ -360,11 +375,16 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
     an interval from a Gaussian in log10 space is symmetric about its median. Intervals that
     miss the observed cycle life are drawn at full strength, and the `max_labels` that miss by
     the largest factor are labeled by id.
+
+    The axes span the observed cycle life, widened by INTERVAL_AXIS_MARGIN each way, so one
+    absurd prediction can't squash every panel. Intervals are cut at the edge, and a median
+    beyond it is drawn as a triangle on the edge.
     """
     models = list(dict.fromkeys(predictions["model"]))
     test = predictions[predictions["split"].isin(splits)]
-    lo = 0.85 * min(test["cycle_life"].min(), test["lower"].min())
-    hi = 1.15 * max(test["cycle_life"].max(), test["upper"].max())
+    lo = test["cycle_life"].min() / INTERVAL_AXIS_MARGIN
+    hi = test["cycle_life"].max() * INTERVAL_AXIS_MARGIN
+    any_off_scale = False
     ticks = [t for t in (100, 200, 500, 1000, 2000, 5000, 10000, 20000) if lo <= t <= hi]
     fig, axes, grid = _panels(models, 3.3)
     to_label = []
@@ -381,11 +401,16 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
                 ax.vlines(d["cycle_life"], d["lower"], d["upper"], color=SPLIT_COLORS[split], lw=lw, alpha=alpha,
                           zorder=2 + missed)
             d = cells[in_split]
-            ax.scatter(d["cycle_life"], d["predicted"], s=0.7 * MARKER_SIZE, color=SPLIT_COLORS[split],
-                       edgecolors=SURFACE, linewidths=0.9, zorder=4 + z, clip_on=False)
+            shown = d["predicted"].clip(lo, hi)
+            off_scale = shown != d["predicted"]
+            any_off_scale |= bool(off_scale.any())
+            for marker, keep in (("o", ~off_scale), ("v", off_scale & (shown == lo)), ("^", off_scale & (shown == hi))):
+                ax.scatter(d["cycle_life"][keep], shown[keep], s=0.7 * MARKER_SIZE, marker=marker,
+                           color=SPLIT_COLORS[split], edgecolors=SURFACE, linewidths=0.9, zorder=4 + z, clip_on=False)
 
         ax.set(xscale="log", yscale="log", xlim=(lo, hi), ylim=(lo, hi), aspect="equal")
-        to_label.append((ax, cells.loc[miss[outside].nlargest(max_labels).index]))
+        labeled = cells.loc[miss[outside].nlargest(max_labels).index]
+        to_label.append((ax, labeled.assign(predicted=labeled["predicted"].clip(lo, hi))))
         counts = ", ".join(
             f"{SPLIT_LABELS[s].split()[0].lower()} {outside[cells['split'] == s].sum()}/{(cells['split'] == s).sum()}"
             for s in splits
@@ -407,7 +432,10 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
         Line2D([], [], color=INK_SECONDARY, lw=1.2, label="Missed interval (full strength)"),
         Line2D([], [], color=INK_MUTED, lw=0.8, label="Perfect prediction"),
     ]
-    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
+    if any_off_scale:
+        handles.append(Line2D([], [], color=INK_SECONDARY, marker="v", linestyle="none", markersize=6,
+                              label="Median off the scale"))
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles) if grid.shape[1] >= 3 else 2)
     fig.suptitle(title, fontsize=11, fontweight="semibold")
     fig.draw_without_rendering()  # run the layout, so the labels are spaced on the final axes
     for ax, cells in to_label:

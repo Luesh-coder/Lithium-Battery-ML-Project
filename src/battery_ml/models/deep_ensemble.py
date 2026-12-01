@@ -1,10 +1,9 @@
 """Deep ensembles (Lakshminarayanan et al., 2017) for prediction intervals (Weeks 5-6).
 
-Train `ensemble_size` networks that differ only in their random seed: weight
-initialization, minibatch order, and (for CNNRegressor) which training cells are held out
-for early stopping. Each outputs a mean and a variance and is trained on the Gaussian
-negative log-likelihood. The ensemble predicts the uniform mixture of the members'
-Gaussians, summarized by its mean and variance [3]:
+Train `ensemble_size` networks that differ only in their random seed (weight
+initialization and minibatch order). Each outputs a mean and a variance and is trained on
+the Gaussian negative log-likelihood. The ensemble predicts the uniform mixture of the
+members' Gaussians, summarized by its mean and variance [3]:
     mu  = mean_m(mu_m)
     var = mean_m(sigma_m**2 + mu_m**2) - mu**2
         = mean_m(sigma_m**2)   aleatoric: the noise each member expects
@@ -13,9 +12,20 @@ predict_gaussian returns (mu, sqrt(var)) over the target, like the GP's, so both
 by battery_ml.evaluation.score_gaussian and turned into intervals in cycles by
 battery_ml.evaluation.gaussian_interval.
 
+Training length (refit=True). Each member first trains with early stopping on its own
+held-out training cells; with CNNRegressor the seed picks the fold, so the members' folds
+together cover the training split. The median of their best epochs is the epoch count, and
+every member is then retrained from scratch on all the training cells for that many epochs.
+That uses every training cell, and one unlucky fold can't leave a member undertrained (a
+fold holding out the shortest- and longest-lived cells stops after a few epochs, because the
+network must extrapolate to them). The median, not the mean validation curve, picks the
+count for the same reason: that fold's loss grows without bound and would dominate a mean.
+With refit=False each member keeps its own early-stopped weights.
+
 This module doesn't import torch. A member is any object with fit(curves, y, scalars),
 which returns the member, and predict_gaussian(curves, scalars) -> (mu, sigma), such as
-battery_ml.models.cnn.CNNRegressor with training loss "gaussian_nll".
+battery_ml.models.cnn.CNNRegressor with training loss "gaussian_nll". With refit, the
+members of the first round also need `best_epoch`.
 """
 
 import numpy as np
@@ -33,12 +43,23 @@ def gaussian_mixture(mus, sigmas):
     return mus.mean(axis=0), np.hypot(aleatoric, epistemic), aleatoric, epistemic
 
 
+def median_epochs(best_epochs):
+    """Training length for the refit: the median of the members' early-stopping epochs."""
+    return max(1, int(round(float(np.median(best_epochs)))))
+
+
 class DeepEnsemble:
-    def __init__(self, make_member, ensemble_size, seed):
-        self.make_member = make_member  # make_member(seed) -> a fresh, unfitted member
+    def __init__(self, make_member, ensemble_size, seed, refit=False):
+        """make_member(seed) returns a fresh member that early-stops on its own validation
+        cells; with refit, make_member(seed, epochs) returns one that trains on every cell it
+        is given for exactly `epochs` epochs."""
+        self.make_member = make_member
         self.ensemble_size = ensemble_size
         self.seed = seed
+        self.refit = refit
         self.members = []
+        self.selection_members = []  # refit only: the early-stopped first round
+        self.epochs = None  # refit only: the chosen training length
 
     @classmethod
     def from_members(cls, members, seed=None):
@@ -49,7 +70,14 @@ class DeepEnsemble:
 
     def fit(self, curves, y, scalars=None):
         """Fit member m with seed `seed + m` on the same cells (pass the training split only)."""
-        self.members = [self.make_member(self.seed + m).fit(curves, y, scalars) for m in range(self.ensemble_size)]
+        seeds = [self.seed + m for m in range(self.ensemble_size)]
+        members = [self.make_member(seed).fit(curves, y, scalars) for seed in seeds]
+        if not self.refit:
+            self.members = members
+            return self
+        self.selection_members = members
+        self.epochs = median_epochs([member.best_epoch for member in members])
+        self.members = [self.make_member(seed, self.epochs).fit(curves, y, scalars) for seed in seeds]
         return self
 
     def predict_members(self, curves, scalars=None):

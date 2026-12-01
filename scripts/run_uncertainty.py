@@ -15,7 +15,9 @@ standardized residuals z (bias and calibration of the spread).
 - deep_ensemble: uncertainty.ensemble_size CNNs on the delta Q(V) curves [3], each also
   given the Severson feature set in its dense head ("none": curves only). Architecture and
   training come from cnn: in the config, with deep_ensemble.training on top (the Gaussian
-  NLL loss). Trains on the GPU when there is one.
+  NLL loss). With deep_ensemble.refit, the members' early stopping only picks the epoch
+  count (the median of their best epochs), and each member is then retrained on all the
+  training cells for that many epochs. Trains on the GPU when there is one.
 
 The feature sets default to gaussian_process.feature_sets and deep_ensemble.feature_sets;
 --feature-sets sets both.
@@ -26,8 +28,10 @@ Outputs, with <name> = gp_<feature set> or deep_ensemble_<feature set or "curves
     results/metrics/<name>_predictions.csv  per cell: median and interval in cycles, mu and sigma
                                             (deep ensemble: also sigma_aleatoric, sigma_epistemic)
     results/metrics/<name>_kernel.csv       GP: fitted hyperparameters per window
-    results/metrics/<name>_members.csv      deep ensemble: each member scored on its own
-    results/metrics/<name>_history.csv      deep ensemble: train / validation NLL per member and epoch
+    results/metrics/<name>_members.csv      deep ensemble: each member scored on its own (and its epochs)
+    results/metrics/<name>_history.csv      deep ensemble: train / validation NLL per stage, member and epoch
+                                            (stage "validation": the early-stopped round; "refit": the
+                                            members kept, trained on every training cell)
     results/models/<name>_w<window>.pt      deep ensemble: list of member checkpoints. Reload with
         DeepEnsemble.from_members([CNNRegressor.from_checkpoint(c) for c in torch.load(path, weights_only=True)])
 
@@ -110,6 +114,11 @@ def run_deep_ensemble(cfg, cells, splits, feature_set, windows):
     model_dir = cfg["paths"]["results_dir"] / "models"
     model_dir.mkdir(parents=True, exist_ok=True)
 
+    def make_member(seed, epochs=None):
+        """An early-stopped member, or for the refit one trained on every cell for `epochs` epochs."""
+        config = training if epochs is None else {**training, "epochs": epochs, "val_fraction": 0}
+        return CNNRegressor(architecture, config, seed, device)
+
     scores, predictions, members, histories = [], [], [], []
     for window in windows:
         ref, last = cfg["windows"][window]["ref"], cfg["windows"][window]["last"]
@@ -118,19 +127,27 @@ def run_deep_ensemble(cfg, cells, splits, feature_set, windows):
         curves, scalars, y_train = data["train"]
         target = np.log10(y_train) if log_target else y_train
         ensemble = DeepEnsemble(
-            lambda seed: CNNRegressor(architecture, training, seed, device),
-            cfg["uncertainty"]["ensemble_size"],
-            cfg["seed"],
+            make_member, cfg["uncertainty"]["ensemble_size"], cfg["seed"], refit=cfg["deep_ensemble"]["refit"]
         )
         print(f"{name}, window {window}: training {ensemble.ensemble_size} members on {device}")
         ensemble.fit(curves, target, scalars)
         torch.save([m.checkpoint() for m in ensemble.members], model_dir / f"{name}_w{window}.pt")
-        for m, member in enumerate(ensemble.members):
-            history = pd.DataFrame(member.history).assign(window=window, member=m)
-            histories.append(history[["window", "member", "epoch", "train_loss", "val_loss"]])
-            best = history.iloc[member.best_epoch - 1]
-            print(f"  member {m} (seed {member.seed}): kept epoch {member.best_epoch}/{len(history)}, "
-                  f"train NLL {best.train_loss:.2f}, val NLL {best.val_loss:.2f} on {len(member.val_index)} cells")
+        stages = {"validation": ensemble.selection_members or ensemble.members}
+        if ensemble.refit:
+            stages["refit"] = ensemble.members
+        for stage, stage_members in stages.items():
+            for m, member in enumerate(stage_members):
+                history = pd.DataFrame(member.history).assign(window=window, stage=stage, member=m)
+                histories.append(history[["window", "stage", "member", "epoch", "train_loss", "val_loss"]])
+        for m, member in enumerate(stages["validation"]):
+            best = member.history[member.best_epoch - 1]
+            print(f"  member {m} (seed {member.seed}): best epoch {member.best_epoch}/{len(member.history)}, "
+                  f"train NLL {best['train_loss']:.2f}, val NLL {best['val_loss']:.2f} "
+                  f"on {len(member.val_index)} held-out cells")
+        if ensemble.refit:
+            final = ", ".join(f"{member.history[-1]['train_loss']:.2f}" for member in ensemble.members)
+            print(f"  refit: each member retrained on all {len(target)} training cells for {ensemble.epochs} "
+                  f"epochs (the median best epoch); final train NLL {final}")
 
         for split, (curves, scalars, y) in data.items():
             y = pd.Series(y, index=pd.Index(splits[split], name="cell_id"))
@@ -146,7 +163,7 @@ def run_deep_ensemble(cfg, cells, splits, feature_set, windows):
             )
             for m in range(len(mus)):
                 members.append(
-                    {"window": window, "member": m, "split": split,
+                    {"window": window, "member": m, "epochs": ensemble.members[m].best_epoch, "split": split,
                      **score_gaussian(y, mus[m], sigmas[m], level, log_target)}
                 )
     predictions = pd.concat(predictions).rename_axis("cell_id")
