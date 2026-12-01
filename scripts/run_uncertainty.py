@@ -2,6 +2,8 @@
 
     python scripts/run_uncertainty.py                                # GP, every window and feature set
     python scripts/run_uncertainty.py --windows 100 --feature-sets variance full
+    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble
+    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble --feature-sets none
 
 Each method is fit on the train split only and predicts a Gaussian N(mu, sigma**2) over
 log10 cycle life for every cell. battery_ml.evaluation.score_gaussian scores it on all
@@ -9,14 +11,27 @@ three splits: RMSE and MAPE of the median; coverage, mean width (cycles) and int
 of the central interval at uncertainty.interval_level; NLL; and the mean and SD of the
 standardized residuals z (bias and calibration of the spread).
 
-Outputs, with <name> = gp_<feature set>:
+- gp: a Gaussian process on a Severson feature set [1] (gaussian_process: in the config).
+- deep_ensemble: uncertainty.ensemble_size CNNs on the delta Q(V) curves [3], each also
+  given the Severson feature set in its dense head ("none": curves only). Architecture and
+  training come from cnn: in the config, with deep_ensemble.training on top (the Gaussian
+  NLL loss). Trains on the GPU when there is one.
+
+The feature sets default to gaussian_process.feature_sets and deep_ensemble.feature_sets;
+--feature-sets sets both.
+
+Outputs, with <name> = gp_<feature set> or deep_ensemble_<feature set or "curves">:
     results/metrics/<name>.csv              window, model, split, rmse, mape, coverage, width,
                                             interval_score, nll, z_mean, z_sd
     results/metrics/<name>_predictions.csv  per cell: median and interval in cycles, mu and sigma
-    results/metrics/<name>_kernel.csv       fitted GP hyperparameters per window
+                                            (deep ensemble: also sigma_aleatoric, sigma_epistemic)
+    results/metrics/<name>_kernel.csv       GP: fitted hyperparameters per window
+    results/metrics/<name>_members.csv      deep ensemble: each member scored on its own
+    results/metrics/<name>_history.csv      deep ensemble: train / validation NLL per member and epoch
+    results/models/<name>_w<window>.pt      deep ensemble: list of member checkpoints. Reload with
+        DeepEnsemble.from_members([CNNRegressor.from_checkpoint(c) for c in torch.load(path, weights_only=True)])
 
-Plot them with scripts/plot_uncertainty.py. The deep ensemble
-(battery_ml.models.deep_ensemble) is not implemented yet.
+Plot them with scripts/plot_uncertainty.py.
 """
 
 import argparse
@@ -27,7 +42,7 @@ import pandas as pd
 from battery_ml.config import load_config
 from battery_ml.data import SPLITS, load_cells, severson_splits
 from battery_ml.evaluation import gaussian_interval, score_gaussian
-from battery_ml.features import FEATURE_SETS, build_feature_table
+from battery_ml.features import FEATURE_SETS, build_feature_table, network_inputs
 from battery_ml.models.gaussian_process import fit_gp, kernel_summary, predict_gaussian
 
 METHODS = ("gp", "deep_ensemble")
@@ -74,7 +89,84 @@ def run_gp(cfg, cells, splits, feature_set, windows):
                 {"window": window, "model": name, "split": split, **score_gaussian(y, mu, sigma, level, log_target)}
             )
             predictions.append(gaussian_predictions(window, name, split, y, mu, sigma, level, log_target))
-    return name, pd.DataFrame(scores), pd.concat(predictions).rename_axis("cell_id"), pd.DataFrame(kernels)
+    predictions = pd.concat(predictions).rename_axis("cell_id")
+    return name, pd.DataFrame(scores), predictions, {"kernel": pd.DataFrame(kernels)}
+
+
+def run_deep_ensemble(cfg, cells, splits, feature_set, windows):
+    """Train and score a deep ensemble of CNNs on delta Q curves (plus a Severson feature set) per window."""
+    import torch  # only the deep ensemble needs PyTorch
+
+    from battery_ml.models.cnn import CNNRegressor
+    from battery_ml.models.deep_ensemble import DeepEnsemble, gaussian_mixture
+
+    scalar_features = None if feature_set == "none" else feature_set
+    name = f"deep_ensemble_{scalar_features or 'curves'}"
+    level = cfg["uncertainty"]["interval_level"]
+    log_target = cfg["features"]["log_target"]
+    architecture = cfg["cnn"]["architecture"]
+    training = {**cfg["cnn"]["training"], **cfg["deep_ensemble"]["training"]}
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model_dir = cfg["paths"]["results_dir"] / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    scores, predictions, members, histories = [], [], [], []
+    for window in windows:
+        ref, last = cfg["windows"][window]["ref"], cfg["windows"][window]["last"]
+        data = {split: network_inputs(cells, splits[split], ref, last, scalar_features) for split in SPLITS}
+
+        curves, scalars, y_train = data["train"]
+        target = np.log10(y_train) if log_target else y_train
+        ensemble = DeepEnsemble(
+            lambda seed: CNNRegressor(architecture, training, seed, device),
+            cfg["uncertainty"]["ensemble_size"],
+            cfg["seed"],
+        )
+        print(f"{name}, window {window}: training {ensemble.ensemble_size} members on {device}")
+        ensemble.fit(curves, target, scalars)
+        torch.save([m.checkpoint() for m in ensemble.members], model_dir / f"{name}_w{window}.pt")
+        for m, member in enumerate(ensemble.members):
+            history = pd.DataFrame(member.history).assign(window=window, member=m)
+            histories.append(history[["window", "member", "epoch", "train_loss", "val_loss"]])
+            best = history.iloc[member.best_epoch - 1]
+            print(f"  member {m} (seed {member.seed}): kept epoch {member.best_epoch}/{len(history)}, "
+                  f"train NLL {best.train_loss:.2f}, val NLL {best.val_loss:.2f} on {len(member.val_index)} cells")
+
+        for split, (curves, scalars, y) in data.items():
+            y = pd.Series(y, index=pd.Index(splits[split], name="cell_id"))
+            mus, sigmas = ensemble.predict_members(curves, scalars)
+            mu, sigma, aleatoric, epistemic = gaussian_mixture(mus, sigmas)
+            scores.append(
+                {"window": window, "model": name, "split": split, **score_gaussian(y, mu, sigma, level, log_target)}
+            )
+            predictions.append(
+                gaussian_predictions(window, name, split, y, mu, sigma, level, log_target).assign(
+                    sigma_aleatoric=aleatoric, sigma_epistemic=epistemic
+                )
+            )
+            for m in range(len(mus)):
+                members.append(
+                    {"window": window, "member": m, "split": split,
+                     **score_gaussian(y, mus[m], sigmas[m], level, log_target)}
+                )
+    predictions = pd.concat(predictions).rename_axis("cell_id")
+    extra = {"members": pd.DataFrame(members), "history": pd.concat(histories)}
+    return name, pd.DataFrame(scores), predictions, extra
+
+
+def print_summary(name, scores, predictions, extra, level):
+    table = scores.set_index(["window", "split"])[SCORE_COLUMNS].sort_index(ascending=[False, True])
+    print(f"\n{name}  (RMSE, width and interval score in cycles; {level:.0%} interval; NLL in nats)")
+    print(table.round(2).to_string())
+    if "kernel" in extra:
+        print(f"fitted kernel:\n{extra['kernel'].set_index('window').T.to_string(float_format='{:.3g}'.format)}")
+    if "members" in extra:
+        sd = predictions.groupby(["window", "split"])[["sigma", "sigma_aleatoric", "sigma_epistemic"]].mean()
+        print("mean predicted SD in log10 cycles (sigma**2 = aleatoric**2 + epistemic**2):")
+        print(sd.sort_index(ascending=[False, True]).round(4).to_string())
+        single = extra["members"].groupby(["window", "split"])[["rmse", "interval_score", "nll"]].mean()
+        print("single members, averaged (compare with the ensemble above):")
+        print(single.sort_index(ascending=[False, True]).round(2).to_string())
 
 
 def main():
@@ -84,35 +176,35 @@ def main():
     parser.add_argument("--methods", choices=METHODS, nargs="+", default=["gp"])
     parser.add_argument(
         "--feature-sets",
-        choices=FEATURE_SETS,
+        choices=[*FEATURE_SETS, "none"],
         nargs="+",
         default=None,
-        help="Severson feature sets for the GP (default: gaussian_process.feature_sets in the config)",
+        help="Severson feature sets (default: <method>.feature_sets in the config); "
+        "'none' = deep ensemble on the curves only",
     )
     args = parser.parse_args()
-    if "deep_ensemble" in args.methods:
-        raise NotImplementedError("the deep ensemble is not implemented yet; run with --methods gp")
+    if "gp" in args.methods and args.feature_sets and "none" in args.feature_sets:
+        parser.error("the GP needs a feature set; 'none' only applies to --methods deep_ensemble")
 
     cfg = load_config(args.config)
     windows = args.windows or list(cfg["windows"])
-    feature_sets = args.feature_sets or cfg["gaussian_process"]["feature_sets"]
     level = cfg["uncertainty"]["interval_level"]
+    runners = {"gp": run_gp, "deep_ensemble": run_deep_ensemble}
+    config_keys = {"gp": "gaussian_process", "deep_ensemble": "deep_ensemble"}
 
     cells = load_cells(cfg["paths"]["preprocessed_dir"] / cfg["data"]["output_file"])
     splits = severson_splits(cells)
     out_dir = cfg["paths"]["results_dir"] / "metrics"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    for feature_set in feature_sets:
-        name, scores, predictions, kernels = run_gp(cfg, cells, splits, feature_set, windows)
-        scores.to_csv(out_dir / f"{name}.csv", index=False)
-        predictions.to_csv(out_dir / f"{name}_predictions.csv")
-        kernels.to_csv(out_dir / f"{name}_kernel.csv", index=False)
-
-        table = scores.set_index(["window", "split"])[SCORE_COLUMNS].sort_index(ascending=[False, True])
-        print(f"\n{name}  (RMSE, width and interval score in cycles; {level:.0%} interval; NLL in nats)")
-        print(table.round(2).to_string())
-        print(f"fitted kernel:\n{kernels.set_index('window').T.to_string(float_format='{:.3g}'.format)}")
+    for method in args.methods:
+        for feature_set in args.feature_sets or cfg[config_keys[method]]["feature_sets"]:
+            name, scores, predictions, extra = runners[method](cfg, cells, splits, feature_set, windows)
+            scores.to_csv(out_dir / f"{name}.csv", index=False)
+            predictions.to_csv(out_dir / f"{name}_predictions.csv")
+            for suffix, table in extra.items():
+                table.to_csv(out_dir / f"{name}_{suffix}.csv", index=False)
+            print_summary(name, scores, predictions, extra, level)
 
 
 if __name__ == "__main__":

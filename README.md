@@ -24,7 +24,7 @@ Severson et al. (2019). The full proposal is in [reports/proposal.pdf](reports/p
 │   ├── train_baselines.py      elastic net / random forest / gradient boosting
 │   ├── plot_baselines.py       result figures -> results/figures/
 │   ├── train_cnn.py            1D CNN on delta Q(V) curves (prototype)
-│   ├── run_uncertainty.py      prediction intervals: Gaussian process (deep ensemble to implement)
+│   ├── run_uncertainty.py      prediction intervals: Gaussian process and deep ensemble
 │   ├── plot_uncertainty.py     interval scores table + calibration and interval figures
 │   └── diagnose_shift.py       which features shift in batch 3 and bias the GP
 ├── src/battery_ml/             importable package used by scripts and notebooks
@@ -73,6 +73,7 @@ the other dependencies, so the notebook only runs `pip install -e .`.
 4. **Cell 4** trains the 1D CNN.
 5. **Cell 5** fits the Gaussian process, scores its prediction intervals, and plots their calibration.
 6. **Cell 6** finds which features shift in batch 3 and which of them bias the GP there.
+7. **Cell 7** trains the deep ensembles on the GPU and plots them next to the GP.
 
 Edit code on your own machine and push. Cell 1 pulls the latest commit.
 
@@ -118,13 +119,28 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    ```powershell
    python scripts/plot_uncertainty.py --window 100
    ```
+   The deep ensemble [3] trains 5 CNNs (`uncertainty.ensemble_size`) on the ΔQ(V) curves, each
+   with a Severson feature set in its dense head, a mean and a variance output, and the
+   Gaussian NLL loss. Each member has its own seed, so each holds out different training
+   cells for early stopping. It predicts the mixture of the members' Gaussians and returns
+   the same `(mu, sigma)` as the GP (`predict_gaussian`), so `score_gaussian` scores both the
+   same way and `plot_uncertainty.py` puts them side by side, a row per method:
+   ```powershell
+   python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble
+   python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble --feature-sets none   # curves only
+   ```
+   Its predictions also split each cell's SD into `sigma_aleatoric` (the noise the members
+   expect) and `sigma_epistemic` (their disagreement). `..._members.csv` scores each member
+   alone and `..._history.csv` has the NLL per epoch. The settings are under `deep_ensemble:`
+   and `cnn:` in `configs/default.yaml`.
+
    To see why a model is biased on batch 3, compare each feature's batch-3 values with the
-   training range and refit the GP leaving one feature out at a time:
+   training range and refit the GP leaving one feature, or one group of related features, out
+   at a time:
    ```powershell
    python scripts/diagnose_shift.py --window 100 --feature-set full
+   python scripts/diagnose_shift.py --window 100 --drop-group min_ir qd_cycle2 qd_fade_intercept
    ```
-   The deep ensemble (`deep_ensemble.py`) is still a stub. It will return the same Gaussian
-   (`predict_gaussian`), so `score_gaussian` scores both methods the same way.
 
 ## Mapping to the proposal
 
@@ -136,7 +152,7 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
 | 1. Elastic net, random forest, gradient boosting | `models/baselines.py`, `scripts/train_baselines.py` | ready |
 | 2. 1D CNN on Q(V) curves | `models/cnn.py`, `scripts/train_cnn.py` | prototype |
 | 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml` | ready for baselines |
-| 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py`, `scripts/run_uncertainty.py` | GP ready; deep ensemble stub |
+| 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py`, `scripts/run_uncertainty.py` | ready |
 | RMSE, MAPE, interval coverage and width | `evaluation/metrics.py` | ready |
 | Calibration: coverage curves, NLL, interval score [4] | `evaluation/calibration.py`, `scripts/plot_uncertainty.py` | ready |
 

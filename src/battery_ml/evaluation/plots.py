@@ -244,60 +244,86 @@ def plot_predicted_vs_observed(predictions, scores, title, outlier_ratio=2.5):
 
 
 def uncertainty_label(model):
-    """Panel title for an uncertainty run: 'gp_full' -> 'GP, full features'."""
+    """Panel title for an uncertainty run: 'gp_full' -> 'GP, full features'. The deep ensemble's
+    CNNs always see the delta Q curves: 'deep_ensemble_full' -> 'Deep ensemble, curves + full'."""
     for method, label in UNCERTAINTY_METHODS.items():
         if model == method:
             return label
         if model.startswith(f"{method}_"):
-            return f"{label}, {model[len(method) + 1:]} features"
+            inputs = model[len(method) + 1 :]
+            if method == "deep_ensemble":
+                return f"{label}, curves only" if inputs == "curves" else f"{label}, curves + {inputs}"
+            return f"{label}, {inputs} features"
     return model
 
 
-def _panels(n, size):
-    """Up to 3 square panels per row with shared axes; returns (fig, axes, ncols)."""
-    ncols = min(n, 3)
-    nrows = math.ceil(n / ncols)
+def _uncertainty_method(model):
+    return next((m for m in UNCERTAINTY_METHODS if model == m or model.startswith(f"{m}_")), model)
+
+
+def _panels(models, size):
+    """A row per method and a column per run of it, in the order given, so each column compares
+    the methods on the same inputs. Square panels with shared axes; unused grid cells are hidden.
+    Returns (fig, axes in the order of `models`, the full grid of axes)."""
+    rows = {}
+    for model in models:
+        rows.setdefault(_uncertainty_method(model), []).append(model)
+    nrows, ncols = len(rows), max(map(len, rows.values()))
     fig = Figure(figsize=(size * ncols, size * nrows + 0.9), layout="constrained")
-    axes = fig.subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False).ravel()
-    for ax in axes[n:]:
-        ax.set_visible(False)
-    return fig, axes[:n], ncols
+    grid = fig.subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False)
+    placed = {}
+    for i, row in enumerate(rows.values()):
+        placed.update(zip(row, grid[i]))
+        for ax in grid[i, len(row) :]:
+            ax.set_visible(False)
+    return fig, [placed[m] for m in models], grid
 
 
-def _label_outer(axes, ncols, xlabel, ylabel):
-    for i, ax in enumerate(axes):
-        if i % ncols == 0:
-            ax.set_ylabel(ylabel)
-        if i >= len(axes) - ncols:
-            ax.set_xlabel(xlabel)
+def _label_outer(grid, xlabel, ylabel):
+    """y label on the first column; x label and tick labels on the lowest visible panel per column."""
+    for ax in grid[:, 0]:
+        ax.set_ylabel(ylabel)
+    for column in grid.T:
+        lowest = [ax for ax in column if ax.get_visible()][-1]
+        lowest.set_xlabel(xlabel)
+        lowest.tick_params(labelbottom=True)
 
 
-def _label_cells(ax, cells, gap_pt=9):
+def _label_cells(ax, cells, gap_pt=9, leader_pt=3):
     """Label each cell's median by id, on the side away from its interval (right when the cell
-    outlived it). Labels on the same side that would overlap are pushed apart vertically."""
-    to_axes = ax.transData + ax.transAxes.inverted()  # depends only on the limits and scales
-    height_pt = ax.get_position().height * ax.figure.get_figheight() * 72
+    outlived it). Labels on the same side that would overlap are pushed apart vertically, and
+    a label moved more than `leader_pt` gets a thin line to its point.
+
+    Spacing is in points on the page, so call this once the layout is final
+    (Figure.draw_without_rendering); before that the axes have a different size.
+    """
+    pt_per_px = 72 / ax.figure.dpi
     for right in (True, False):
         side = cells[(cells["cycle_life"] > cells["upper"]) == right]
-        ys = [to_axes.transform((r["cycle_life"], r["predicted"]))[1] * height_pt for _, r in side.iterrows()]
+        ys = ax.transData.transform(side[["cycle_life", "predicted"]].to_numpy(dtype=float))[:, 1] * pt_per_px
         placed = None
-        for (cell_id, row), y in sorted(zip(side.iterrows(), ys), key=lambda item: -item[1]):
+        for i in np.argsort(-ys, kind="stable"):
+            row, y = side.iloc[i], ys[i]
             target = y if placed is None else min(y, placed - gap_pt)
             placed = target
-            ax.annotate(cell_id, (row["cycle_life"], row["predicted"]), xytext=(7 if right else -7, target - y),
-                        textcoords="offset points", ha="left" if right else "right", va="center", fontsize=7,
-                        color=INK_SECONDARY, zorder=7,
-                        path_effects=[patheffects.withStroke(linewidth=2.5, foreground=SURFACE)])
+            leader = {"arrowstyle": "-", "color": INK_MUTED, "lw": 0.6, "shrinkA": 1, "shrinkB": 4}
+            label = ax.annotate(side.index[i], (row["cycle_life"], row["predicted"]), xytext=(9 if right else -9,
+                                target - y), textcoords="offset points", ha="left" if right else "right",
+                                va="center", fontsize=7, color=INK_SECONDARY, zorder=7,
+                                arrowprops=leader if y - target > leader_pt else None,
+                                path_effects=[patheffects.withStroke(linewidth=2.5, foreground=SURFACE)])
+            label.set_in_layout(False)  # labels must not move the axes they were spaced for
 
 
 def plot_calibration(predictions, title, log_target=True, levels=CALIBRATION_LEVELS):
-    """Observed vs nominal coverage of central intervals: a panel per model, a line per split.
+    """Observed vs nominal coverage of central intervals: a panel per model (a row per method),
+    a line per split.
 
     `predictions` is the per-cell output of run_uncertainty.py for one window (it needs the
     `mu` and `sigma` columns). A line below the diagonal means the intervals are too narrow.
     """
     models = list(dict.fromkeys(predictions["model"]))
-    fig, axes, ncols = _panels(len(models), 3.0)
+    fig, axes, grid = _panels(models, 3.0)
     ticks = (0, 0.25, 0.5, 0.75, 1)
     for ax, model in zip(axes, models):
         ax.plot([0, 1], [0, 1], color=INK_MUTED, lw=0.8, zorder=1)
@@ -313,7 +339,7 @@ def plot_calibration(predictions, title, log_target=True, levels=CALIBRATION_LEV
             axis.set_major_formatter(PercentFormatter(1.0, decimals=0))
     axes[0].text(0.97, 0.03, "Below the line:\nintervals too narrow", transform=axes[0].transAxes,
                  ha="right", va="bottom", fontsize=7.5, color=INK_SECONDARY)
-    _label_outer(axes, ncols, "Nominal coverage", "Observed coverage")
+    _label_outer(grid, "Nominal coverage", "Observed coverage")
 
     handles = [
         Line2D([], [], color=SPLIT_COLORS[s], lw=1.5, marker="o", markersize=6, markeredgecolor=SURFACE,
@@ -326,7 +352,8 @@ def plot_calibration(predictions, title, log_target=True, levels=CALIBRATION_LEV
 
 
 def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
-    """Median prediction and interval per test cell against observed cycle life, a panel per model.
+    """Median prediction and interval per test cell against observed cycle life, a panel per
+    model (a row per method).
 
     `predictions` is the per-cell output of run_uncertainty.py for one window (indexed by cell
     id). Training cells are left out: the model was fit to them. Both axes are logarithmic, so
@@ -339,7 +366,8 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
     lo = 0.85 * min(test["cycle_life"].min(), test["lower"].min())
     hi = 1.15 * max(test["cycle_life"].max(), test["upper"].max())
     ticks = [t for t in (100, 200, 500, 1000, 2000, 5000, 10000, 20000) if lo <= t <= hi]
-    fig, axes, ncols = _panels(len(models), 3.3)
+    fig, axes, grid = _panels(models, 3.3)
+    to_label = []
     for ax, model in zip(axes, models):
         ax.plot([lo, hi], [lo, hi], color=INK_MUTED, lw=0.8, zorder=1)
         cells = test[test["model"] == model]
@@ -357,7 +385,7 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
                        edgecolors=SURFACE, linewidths=0.9, zorder=4 + z, clip_on=False)
 
         ax.set(xscale="log", yscale="log", xlim=(lo, hi), ylim=(lo, hi), aspect="equal")
-        _label_cells(ax, cells.loc[miss[outside].nlargest(max_labels).index])
+        to_label.append((ax, cells.loc[miss[outside].nlargest(max_labels).index]))
         counts = ", ".join(
             f"{SPLIT_LABELS[s].split()[0].lower()} {outside[cells['split'] == s].sum()}/{(cells['split'] == s).sum()}"
             for s in splits
@@ -369,7 +397,7 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
             axis.set_major_locator(FixedLocator(ticks))
             axis.set_minor_locator(NullLocator())
             axis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
-    _label_outer(axes, ncols, "Observed cycle life", "Predicted cycle life")
+    _label_outer(grid, "Observed cycle life", "Predicted cycle life")
 
     handles = [
         Line2D([], [], color=SPLIT_COLORS[s], lw=1.0, marker="o", markersize=6, markeredgecolor=SURFACE,
@@ -381,4 +409,7 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
     ]
     fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
     fig.suptitle(title, fontsize=11, fontweight="semibold")
+    fig.draw_without_rendering()  # run the layout, so the labels are spaced on the final axes
+    for ax, cells in to_label:
+        _label_cells(ax, cells)
     return fig

@@ -98,3 +98,46 @@ def test_rejects_nan_curves(signal):
     curves[0, 0, 0] = np.nan  # e.g. ref = 1 on a batch-1 cell
     with pytest.raises(ValueError, match="ref >= 2"):
         CNNRegressor(ARCH, TRAINING, seed=0, device="cpu").fit(curves, y_log)
+
+
+def test_gaussian_nll_predicts_mean_and_sd(signal):
+    curves, y_log, scalars = signal
+    training = {**TRAINING, "loss": "gaussian_nll"}
+    reg = CNNRegressor(ARCH, training, seed=0, device="cpu").fit(curves[:24], y_log[:24], scalars[:24])
+    assert reg.model.n_outputs == 2
+
+    mu, sigma = reg.predict_gaussian(curves[24:], scalars[24:])
+    assert mu.shape == sigma.shape == (6,) and np.all(sigma > 0)
+    np.testing.assert_allclose(reg.predict(curves[24:], scalars[24:]), mu)  # predict() is the mean
+    # sigma is on the target scale: about the size of the errors, far below the target's spread
+    rmse = np.sqrt(np.mean((mu - y_log[24:]) ** 2))
+    assert sigma.mean() < 0.5 * y_log[:24].std() and rmse < 0.5 * y_log[:24].std()
+
+
+def test_gaussian_nll_checkpoint_round_trip(signal, tmp_path):
+    curves, y_log, _ = signal
+    reg = CNNRegressor(ARCH, {**TRAINING, "epochs": 5, "loss": "gaussian_nll"}, seed=0, device="cpu").fit(curves, y_log)
+    torch.save(reg.checkpoint(), tmp_path / "member.pt")
+    loaded = CNNRegressor.from_checkpoint(torch.load(tmp_path / "member.pt", weights_only=True), device="cpu")
+    for got, expected in zip(loaded.predict_gaussian(curves), reg.predict_gaussian(curves)):
+        np.testing.assert_allclose(got, expected, rtol=1e-6)
+
+
+def test_checkpoint_from_before_the_nll_loss_loads(signal):
+    """Checkpoints saved before the loss option have no n_outputs or training['loss']."""
+    curves, y_log, _ = signal
+    reg = CNNRegressor(ARCH, {**TRAINING, "epochs": 2}, seed=0, device="cpu").fit(curves, y_log)
+    ckpt = reg.checkpoint()
+    del ckpt["n_outputs"]
+    assert "loss" not in ckpt["training"]
+    loaded = CNNRegressor.from_checkpoint(ckpt, device="cpu")
+    np.testing.assert_allclose(loaded.predict(curves), reg.predict(curves), rtol=1e-6)
+
+
+def test_loss_option_is_checked(signal):
+    curves, y_log, _ = signal
+    with pytest.raises(ValueError, match="loss"):
+        CNNRegressor(ARCH, {**TRAINING, "loss": "mae"}, seed=0)
+    reg = CNNRegressor(ARCH, {**TRAINING, "epochs": 2}, seed=0, device="cpu").fit(curves, y_log)
+    with pytest.raises(ValueError, match="gaussian_nll"):
+        reg.predict_gaussian(curves)

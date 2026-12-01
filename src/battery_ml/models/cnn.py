@@ -4,8 +4,9 @@ Input:  curves of shape (batch, channels, n_voltage_points), e.g. delta Q(V) fro
         battery_ml.features.delta_q_curves.
 Extra:  optional scalar features (e.g. a Severson `full` feature row [1]) concatenated
         after the convolutional trunk, before the dense head.
-Output: standardized log10(cycle life), shape (batch, n_outputs). The deep ensemble [3]
-        can use n_outputs=2 for a mean and a variance.
+Output: standardized log10(cycle life), shape (batch, n_outputs). With training loss
+        `gaussian_nll` there are two outputs, a mean and a variance (softplus of the second
+        output), as in each member of a deep ensemble [3].
 
 CNNRegressor wraps the network in a fit / predict interface like the sklearn baselines.
 The training split has only 41 cells, so the network is small and training uses dropout,
@@ -19,6 +20,8 @@ import torch
 from torch import nn
 
 CURVE_TRANSFORMS = ("none", "asinh")
+LOSSES = ("mse", "gaussian_nll")
+MIN_VARIANCE = 1e-6  # added to the softplus variance (standardized target), as in [3]
 
 
 class CycleLifeCNN(nn.Module):
@@ -55,6 +58,7 @@ class CycleLifeCNN(nn.Module):
         )
         self.in_channels = in_channels
         self.n_scalar_features = n_scalar_features
+        self.n_outputs = n_outputs
 
     def forward(self, curves: torch.Tensor, scalars: torch.Tensor | None = None) -> torch.Tensor:
         z = self.trunk(curves)
@@ -88,6 +92,11 @@ def _finite(x, name, hint=""):
     return x
 
 
+def _variance(out):
+    """Predicted variance from the second network output, shape (batch, 1)."""
+    return nn.functional.softplus(out[:, 1:2]) + MIN_VARIANCE
+
+
 def _fit_scaler(x, axis):
     """(mean, std) over `axis`; a zero std becomes 1."""
     mean, std = x.mean(axis=axis, keepdims=True), x.std(axis=axis, keepdims=True)
@@ -101,11 +110,18 @@ class CNNRegressor:
     split only. It holds out `val_fraction` of those cells and keeps the weights from the
     epoch with the lowest validation loss. predict() returns the target on the scale that
     fit() was given (log10 cycles in scripts/train_cnn.py).
+
+    training["loss"] is "mse" (the default) or "gaussian_nll". The latter trains a mean and a
+    variance on the Gaussian negative log-likelihood (the validation loss is then NLL too),
+    and predict_gaussian() returns both.
     """
 
     def __init__(self, architecture, training, seed, device=None):
         if training["curve_transform"] not in CURVE_TRANSFORMS:
             raise ValueError(f"curve_transform must be one of {CURVE_TRANSFORMS}")
+        self.loss = training.get("loss", "mse")
+        if self.loss not in LOSSES:
+            raise ValueError(f"loss must be one of {LOSSES}, got {self.loss!r}")
         self.architecture = dict(architecture)
         self.training = dict(training)
         self.seed = seed
@@ -124,7 +140,9 @@ class CNNRegressor:
 
         torch.manual_seed(self.seed)
         n_scalars = 0 if scalars is None else np.shape(scalars)[1]
-        self.model = CycleLifeCNN(curves.shape[1], n_scalars, **self.architecture).to(self.device)
+        n_outputs = 2 if self.loss == "gaussian_nll" else 1
+        self.model = CycleLifeCNN(curves.shape[1], n_scalars, n_outputs=n_outputs, **self.architecture)
+        self.model.to(self.device)
         xc, xs = self._inputs(curves, scalars)
         mean, std = self.scalers["target"]
         target = self._tensor(((y - mean) / std)[:, None])
@@ -133,12 +151,18 @@ class CNNRegressor:
         return self
 
     def predict(self, curves, scalars=None):
-        xc, xs = self._inputs(curves, scalars)
-        self.model.eval()
-        with torch.no_grad():
-            out = self.model(xc, xs)[:, 0].cpu().numpy().astype(float)
+        """The predicted target (the mean, for a gaussian_nll model)."""
         mean, std = self.scalers["target"]
-        return out * std + mean
+        return self._outputs(curves, scalars)[:, 0] * std + mean
+
+    def predict_gaussian(self, curves, scalars=None):
+        """(mu, sigma) per cell on the target scale; needs training loss gaussian_nll."""
+        if self.loss != "gaussian_nll":
+            raise ValueError("predict_gaussian needs a model trained with loss 'gaussian_nll'")
+        out = self._outputs(curves, scalars)
+        mean, std = self.scalers["target"]
+        variance = _variance(torch.from_numpy(out)).numpy()[:, 0]
+        return out[:, 0] * std + mean, np.sqrt(variance) * std
 
     def checkpoint(self):
         """A dict for torch.save. Rebuild with from_checkpoint(torch.load(path))."""
@@ -148,6 +172,7 @@ class CNNRegressor:
             "seed": self.seed,
             "in_channels": self.model.in_channels,
             "n_scalar_features": self.model.n_scalar_features,
+            "n_outputs": self.model.n_outputs,
             "state_dict": {k: v.cpu() for k, v in self.model.state_dict().items()},
             "curve_scale": self.curve_scale,
             "scalers": {
@@ -161,7 +186,9 @@ class CNNRegressor:
     @classmethod
     def from_checkpoint(cls, ckpt, device=None):
         reg = cls(ckpt["architecture"], ckpt["training"], ckpt["seed"], device)
-        reg.model = CycleLifeCNN(ckpt["in_channels"], ckpt["n_scalar_features"], **reg.architecture).to(reg.device)
+        n_outputs = ckpt.get("n_outputs", 1)  # checkpoints from before the gaussian_nll loss have one output
+        reg.model = CycleLifeCNN(ckpt["in_channels"], ckpt["n_scalar_features"], n_outputs=n_outputs, **reg.architecture)
+        reg.model.to(reg.device)
         reg.model.load_state_dict(ckpt["state_dict"])
         reg.curve_scale = ckpt["curve_scale"]
         reg.scalers = {k: None if v is None else tuple(a.numpy() for a in v) for k, v in ckpt["scalers"].items()}
@@ -190,16 +217,28 @@ class CNNRegressor:
         mean, std = self.scalers["scalar"]
         return xc, self._tensor((_finite(scalars, "scalars") - mean) / std)
 
+    def _outputs(self, curves, scalars):
+        """Raw network outputs (standardized target scale) as a float64 array."""
+        xc, xs = self._inputs(curves, scalars)
+        self.model.eval()
+        with torch.no_grad():
+            return self.model(xc, xs).cpu().numpy().astype(float)
+
     def _forward(self, xc, xs, idx):
         return self.model(xc[idx], None if xs is None else xs[idx])
+
+    def _criterion(self, out, target):
+        if self.loss == "gaussian_nll":
+            return nn.functional.gaussian_nll_loss(out[:, :1], target, _variance(out))
+        return nn.functional.mse_loss(out, target)
 
     def _loss(self, xc, xs, target, idx):
         self.model.eval()
         with torch.no_grad():
-            return nn.functional.mse_loss(self._forward(xc, xs, idx), target[idx]).item()
+            return self._criterion(self._forward(xc, xs, idx), target[idx]).item()
 
     def _train(self, xc, xs, target, fit_idx, val_idx):
-        """Minibatch AdamW on MSE. Returns (history, epoch whose weights are kept)."""
+        """Minibatch AdamW on the training loss. Returns (history, epoch whose weights are kept)."""
         t = self.training
         opt = torch.optim.AdamW(self.model.parameters(), lr=t["learning_rate"], weight_decay=t["weight_decay"])
         shuffle = torch.Generator().manual_seed(self.seed)
@@ -212,7 +251,7 @@ class CNNRegressor:
             order = fit_idx[torch.randperm(len(fit_idx), generator=shuffle).to(self.device)]
             for batch in order.split(t["batch_size"]):
                 opt.zero_grad()
-                loss = nn.functional.mse_loss(self._forward(xc, xs, batch), target[batch])
+                loss = self._criterion(self._forward(xc, xs, batch), target[batch])
                 loss.backward()
                 opt.step()
             val_loss = self._loss(xc, xs, target, val_idx) if len(val_idx) else float("nan")

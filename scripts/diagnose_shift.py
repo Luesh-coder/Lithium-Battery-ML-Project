@@ -2,16 +2,19 @@
 
     python scripts/diagnose_shift.py                         # 100-cycle window, full features
     python scripts/diagnose_shift.py --window 50 --feature-set discharge
+    python scripts/diagnose_shift.py --drop-group min_ir qd_cycle2 qd_fade_intercept
 
 1. Feature shift. For each feature and test split: the split's mean minus the training
    mean, in training standard deviations (shift_sd), and the fraction of the split's cells
    outside the training range (frac_outside), where the GP has to extrapolate.
 2. GP ablation. The GP from run_uncertainty.py, refit on all features; on all but one, for
-   each feature ("without <f>"); and on log_var_dq plus one, for each other feature
+   each feature ("without <f>"); without each group in FEATURE_GROUPS and --drop-group
+   ("without <f> + <g>"); and on log_var_dq plus one, for each other feature
    ("variance + <f>"), next to "variance only". Every fit is scored like run_uncertainty.py.
    A feature carries the batch-3 bias if dropping it brings the secondary-test z_mean
    toward 0, or adding it to the variance feature pushes z_mean up (z > 0: cells outlive
-   the prediction).
+   the prediction). Features that measure the same thing need dropping together: with
+   only one of them gone, the GP uses the other.
 
 Outputs:
     results/metrics/shift_features_<feature set>.csv  window, split, feature, train_mean, train_sd,
@@ -32,6 +35,13 @@ from battery_ml.models.gaussian_process import fit_gp, predict_gaussian
 
 VARIANCE_FEATURE = "log_var_dq"
 TEST_SPLITS = ("primary_test", "secondary_test")
+# Features that measure the same property, also dropped as a group. The capacity fade over
+# the first 100 cycles is tiny, so qd_fade_intercept (QD fitted back to cycle 0) is nearly
+# qd_cycle2. A group is skipped when the feature set lacks any of its features.
+FEATURE_GROUPS = (
+    ("qd_cycle2", "qd_fade_intercept"),  # capacity level
+    ("min_ir", "ir_last_minus_cycle2"),  # internal resistance
+)
 
 
 def feature_shift(X_train, X_test):
@@ -49,12 +59,15 @@ def feature_shift(X_train, X_test):
     ).rename_axis("feature")
 
 
-def feature_subsets(features):
-    """(label, columns) for the ablation: all, leave one out, variance plus one."""
+def feature_subsets(features, groups=FEATURE_GROUPS):
+    """(label, columns) for the ablation: all, leave one out, leave a group out, variance plus one."""
     features = list(features)
     yield "all", features
     for f in features:
         yield f"without {f}", [c for c in features if c != f]
+    for group in groups:
+        if set(group) <= set(features):
+            yield "without " + " + ".join(group), [c for c in features if c not in group]
     yield "variance only", [VARIANCE_FEATURE]
     for f in features:
         if f != VARIANCE_FEATURE:
@@ -66,6 +79,14 @@ def main():
     parser.add_argument("--config", default=None, help="YAML config (default: configs/default.yaml)")
     parser.add_argument("--window", type=int, default=100, help="early-prediction window")
     parser.add_argument("--feature-set", choices=("discharge", "full"), default="full")
+    parser.add_argument(
+        "--drop-group",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="FEATURE",
+        help="also refit without these features together (repeatable); adds to FEATURE_GROUPS",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -77,6 +98,10 @@ def main():
     data = {split: build_feature_table(cells, splits[split], args.feature_set, ref, last) for split in SPLITS}
     X_train, y_train = data["train"]
     target = np.log10(y_train) if log_target else y_train
+    unknown = {f for group in args.drop_group for f in group} - set(X_train.columns)
+    if unknown:
+        parser.error(f"--drop-group: {sorted(unknown)} not in the {args.feature_set} features {list(X_train.columns)}")
+    groups = [*FEATURE_GROUPS, *map(tuple, args.drop_group)]
 
     shift = pd.concat(
         feature_shift(X_train, data[split][0]).assign(window=args.window, split=split).reset_index()
@@ -85,7 +110,7 @@ def main():
     shift = shift[["window", "split", "feature", "train_mean", "train_sd", "split_mean", "shift_sd", "frac_outside"]]
 
     rows, order = [], []
-    for subset, columns in feature_subsets(X_train.columns):
+    for subset, columns in feature_subsets(X_train.columns, groups):
         order.append(subset)
         model = fit_gp(X_train[columns], target, cfg["gaussian_process"], cfg["seed"])
         for split, (X, y) in data.items():

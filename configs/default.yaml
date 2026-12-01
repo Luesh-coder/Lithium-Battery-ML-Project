@@ -62,10 +62,19 @@ cnn:
     batch_size: 16
     learning_rate: 1.0e-3
     weight_decay: 1.0e-2    # AdamW (decoupled) weight decay
+    loss: mse               # mse | gaussian_nll (outputs a mean and a variance; used by the deep ensemble)
 
 uncertainty:
   interval_level: 0.95    # nominal coverage of prediction intervals
   ensemble_size: 5        # number of networks in the deep ensemble [3]
+
+# Deep ensemble [3] (scripts/run_uncertainty.py --methods deep_ensemble): ensemble_size CNNs
+# built and trained as under cnn: above, except for the overrides below. Member m uses seed
+# seed + m, which also changes the training cells it holds out for early stopping.
+deep_ensemble:
+  feature_sets: [variance, discharge, full]   # Severson features in each CNN's dense head, as for the GP; none = curves only
+  training:                                   # overrides of cnn.training for the members
+    loss: gaussian_nll
 
 # Gaussian process on the Severson features [1] (scripts/run_uncertainty.py). Kernel:
 # amplitude * RBF + white noise, on standardized features and standardized log10 cycle

@@ -24,18 +24,8 @@ import torch
 from battery_ml.config import load_config
 from battery_ml.data import SPLITS, load_cells, severson_splits
 from battery_ml.evaluation import score_point
-from battery_ml.features import FEATURE_SETS, build_feature_table, delta_q_curves
+from battery_ml.features import FEATURE_SETS, network_inputs
 from battery_ml.models.cnn import CNNRegressor
-
-
-def split_inputs(cells, cell_ids, ref, last, scalar_features):
-    """(curves, scalar features or None, cycle life) for one split."""
-    curves = delta_q_curves(cells, cell_ids, ref, last)
-    y = np.array([cells[cid]["cycle_life"] for cid in cell_ids], dtype=float)
-    if scalar_features is None:
-        return curves, None, y
-    X, _ = build_feature_table(cells, cell_ids, scalar_features, ref, last)
-    return curves, X.to_numpy(dtype=float), y
 
 
 def main():
@@ -68,7 +58,7 @@ def main():
     scores, predictions, histories = [], [], []
     for window in windows:
         ref, last = cfg["windows"][window]["ref"], cfg["windows"][window]["last"]
-        data = {split: split_inputs(cells, splits[split], ref, last, scalar_features) for split in SPLITS}
+        data = {split: network_inputs(cells, splits[split], ref, last, scalar_features) for split in SPLITS}
 
         train_curves, train_scalars, y_train = data["train"]
         target = np.log10(y_train) if log_target else y_train
