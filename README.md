@@ -132,10 +132,12 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble
    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble --feature-sets none   # curves only
    ```
-   Its predictions also split each cell's SD into `sigma_aleatoric` (the noise the members
-   expect) and `sigma_epistemic` (their disagreement). `..._members.csv` scores each member
-   alone and `..._history.csv` has the NLL per epoch. The settings are under `deep_ensemble:`
-   and `cnn:` in `configs/default.yaml`.
+   It is trained `deep_ensemble.repeats` times (3) with different seeds. The first run fills
+   the files below, and `..._repeats.csv` scores every run, so you can see how much the
+   scores move between runs. Its predictions also split each cell's SD into `sigma_aleatoric`
+   (the noise the members expect) and `sigma_epistemic` (their disagreement).
+   `..._members.csv` scores each member alone and `..._history.csv` has the NLL per epoch.
+   The settings are under `deep_ensemble:` and `cnn:` in `configs/default.yaml`.
 
    To see why a model is biased on batch 3, compare each feature's batch-3 values with the
    training range and refit the GP leaving one feature, or one group of related features, out
@@ -167,6 +169,16 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
   it, so compare against their non-parenthetical numbers.
 - **Target.** Models regress log10(cycle life) by default (`features.log_target`), and
   metrics are computed after converting back to cycles.
+- **QD glitches (a deviation from [1]).** The summary discharge capacity of b1c0 and b1c18
+  (primary test) has a one-cycle logging spike (1.54 Ah at cycle 12 and 2.88 Ah at cycle
+  40, against about 1.07 Ah). Left in, it sets `qd_max_minus_cycle2` and tilts the fade fit.
+  Before any QD feature is computed, `features.clean_qd` replaces each cycle that is more than
+  5% away from the median of its 4 neighbors with that median, using only cycles up to the
+  window's last cycle. `train_baselines.py` lists every value it replaced.
+- **Repeatability.** CNN training uses deterministic GPU kernels, so a seed gives the same
+  network on the same GPU and software. The deep ensemble is trained 3 times with different
+  seeds (`deep_ensemble.repeats`), and `deep_ensemble_<set>_repeats.csv` gives the
+  run-to-run spread of its scores.
 - **Shorter windows.** The reference cycles for the 50, 20, and 10-cycle windows in
   `configs/default.yaml` are placeholders. Choose and justify them in the report.
 

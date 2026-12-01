@@ -3,13 +3,27 @@
 All three feature sets are built on delta Q(V) = Q_last(V) - Q_ref(V), the difference
 between two discharge capacity curves on the shared voltage grid. With ref=10, last=100
 this is the paper's delta Q_{100-10}(V). Summary-based features use cycles 2..last.
+
+One deviation from [1]: single-cycle logging glitches in the summary discharge capacity QD
+are replaced (clean_qd) before any QD feature is computed. Two primary-test cells log one
+impossible value each (b1c0: 1.54 Ah at cycle 12; b1c18: 2.88 Ah at cycle 40; cells hold
+about 1.07 Ah). Left in, each sets qd_max_minus_cycle2 on its own and tilts the fade fit.
 """
+
+import warnings
 
 import numpy as np
 import pandas as pd
 from scipy.stats import kurtosis, skew
 
 FEATURE_SETS = ("variance", "discharge", "full")
+
+# A cycle whose QD is more than QD_GLITCH_TOLERANCE (relative) away from the median of its
+# neighbors (QD_GLITCH_WINDOW cycles centered on it, itself excluded) is a logging glitch.
+# Real capacity moves well under 1% per cycle in the first 100 cycles, so a smooth fade, even a
+# fast one (b2c1), stays within a fraction of a percent of that median and is left alone.
+QD_GLITCH_WINDOW = 5
+QD_GLITCH_TOLERANCE = 0.05
 
 
 def delta_q(cell, ref, last):
@@ -18,6 +32,47 @@ def delta_q(cell, ref, last):
     if ref < 1 or last > len(q):
         raise ValueError(f"cycles must be in 1..{len(q)} (the curves that were kept); got {ref} and {last}")
     return q[last - 1].astype(float) - q[ref - 1].astype(float)
+
+
+def clean_qd(qd, window=QD_GLITCH_WINDOW, tolerance=QD_GLITCH_TOLERANCE):
+    """(cleaned QD, glitch mask): each glitch is replaced by the median of its neighbors.
+
+    The neighbors are the `window` cycles centered on it, itself excluded, so a glitch can't
+    pull its own reference. The series is mirrored at both ends, so a glitch on the first or
+    last cycle is caught too. Series shorter than `window` are returned unchanged.
+    """
+    qd = np.asarray(qd, dtype=float)
+    if qd.size < window:
+        return qd.copy(), np.zeros(qd.shape, dtype=bool)
+    half = window // 2
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(qd, half, mode="reflect"), window)
+    neighbors = np.delete(windows, half, axis=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN windows
+        median = np.nanmedian(neighbors, axis=1)
+    with np.errstate(invalid="ignore"):
+        glitch = np.abs(qd - median) > tolerance * np.abs(median)
+    return np.where(glitch, median, qd), glitch
+
+
+def _qd_upto(cell, last):
+    """Cycles 1..last and their cleaned QD. Only these cycles are used, as they would be
+    known right after cycle `last`, so no later cycle leaks into the features."""
+    s = cell["summary"]
+    keep = s["cycle"] <= last
+    return s["cycle"][keep], clean_qd(s["QD"][keep])[0]
+
+
+def qd_glitches(cells, last, cell_ids=None):
+    """Every QD value clean_qd replaces in cycles 1..last: cell_id, cycle, qd, replaced_with."""
+    rows = []
+    for cid in cell_ids if cell_ids is not None else cells:
+        s = cells[cid]["summary"]
+        keep = s["cycle"] <= last
+        cleaned, glitch = clean_qd(s["QD"][keep])
+        for cycle, raw, new in zip(s["cycle"][keep][glitch], s["QD"][keep][glitch], cleaned[glitch]):
+            rows.append({"cell_id": cid, "cycle": int(cycle), "qd": float(raw), "replaced_with": float(new)})
+    return pd.DataFrame(rows, columns=["cell_id", "cycle", "qd", "replaced_with"])
 
 
 def _summary_window(cell, key, first, last):
@@ -45,20 +100,22 @@ def cell_features(cell, feature_set, ref, last):
     if feature_set == "variance":
         return feats
 
-    qd2 = _summary_at(cell, "QD", 2)
+    qd_cycles, qd = _qd_upto(cell, last)
+    if not np.any(qd_cycles == 2):
+        raise ValueError("no summary value for QD at cycle 2")
+    qd2 = qd[qd_cycles == 2][0]
+    qd_cycles, qd = qd_cycles[qd_cycles >= 2], qd[qd_cycles >= 2]  # cycles 2..last
     feats["log_min_dq"] = _log_abs(np.min(dq))
     feats["qd_cycle2"] = qd2
 
     if feature_set == "discharge":
-        _, qd = _summary_window(cell, "QD", 2, last)
         feats["log_skew_dq"] = _log_abs(skew(dq))
         feats["log_kurt_dq"] = _log_abs(kurtosis(dq))
         feats["qd_max_minus_cycle2"] = np.max(qd) - qd2
         return feats
 
     if feature_set == "full":
-        cycles, qd = _summary_window(cell, "QD", 2, last)
-        slope, intercept = np.polyfit(cycles, qd, 1)
+        slope, intercept = np.polyfit(qd_cycles, qd, 1)
         _, charge_time = _summary_window(cell, "chargetime", 2, 6)
         t_cycles, t_avg = _summary_window(cell, "Tavg", 2, last)
         _, ir = _summary_window(cell, "IR", 2, last)

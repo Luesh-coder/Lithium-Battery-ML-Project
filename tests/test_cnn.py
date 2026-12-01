@@ -6,7 +6,7 @@ torch = pytest.importorskip("torch")
 from conftest import make_cell  # noqa: E402
 
 from battery_ml.features import delta_q_curves  # noqa: E402
-from battery_ml.models.cnn import CNNRegressor, CycleLifeCNN, validation_split  # noqa: E402
+from battery_ml.models.cnn import AdaptiveAvgPool1d, CNNRegressor, CycleLifeCNN, validation_split  # noqa: E402
 
 ARCH = {"conv_channels": [4, 8], "kernel_size": 5, "pool_size": 4, "pooled_length": 4, "hidden_units": 8, "dropout": 0.0}
 TRAINING = {
@@ -141,3 +141,21 @@ def test_loss_option_is_checked(signal):
     reg = CNNRegressor(ARCH, {**TRAINING, "epochs": 2}, seed=0, device="cpu").fit(curves, y_log)
     with pytest.raises(ValueError, match="gaussian_nll"):
         reg.predict_gaussian(curves)
+
+
+@pytest.mark.parametrize("length", [5, 8, 9, 15, 62, 1000])
+def test_adaptive_pool_matches_torch(length):
+    x = torch.randn(3, 4, length, dtype=torch.float64, requires_grad=True)
+    ours, theirs = AdaptiveAvgPool1d(8)(x), torch.nn.AdaptiveAvgPool1d(8)(x)
+    torch.testing.assert_close(ours, theirs)
+    weights = torch.randn_like(ours)
+    grad_ours = torch.autograd.grad((ours * weights).sum(), x)[0]
+    grad_theirs = torch.autograd.grad((theirs * weights).sum(), x)[0]
+    torch.testing.assert_close(grad_ours, grad_theirs)
+
+
+def test_fit_is_repeatable_and_turns_on_deterministic_kernels(signal):
+    curves, y_log, _ = signal
+    fits = [CNNRegressor(ARCH, {**TRAINING, "epochs": 5}, seed=3, device="cpu").fit(curves, y_log) for _ in range(2)]
+    assert torch.are_deterministic_algorithms_enabled() and torch.backends.cudnn.deterministic
+    np.testing.assert_array_equal(fits[0].predict(curves), fits[1].predict(curves))

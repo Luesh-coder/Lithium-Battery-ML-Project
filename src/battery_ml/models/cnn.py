@@ -11,9 +11,14 @@ Output: standardized log10(cycle life), shape (batch, n_outputs). With training 
 CNNRegressor wraps the network in a fit / predict interface like the sklearn baselines.
 The training split has only 41 cells, so the network is small and training uses dropout,
 weight decay, and early stopping on training cells held out for validation.
+
+Training is deterministic: fit() switches PyTorch to deterministic kernels, and the adaptive
+pooling layer is AdaptiveAvgPool1d below instead of torch's (its CUDA backward uses atomic
+adds). A seed then gives the same network on the same GPU and software versions.
 """
 
 import copy
+import os
 
 import numpy as np
 import torch
@@ -22,6 +27,34 @@ from torch import nn
 CURVE_TRANSFORMS = ("none", "asinh")
 LOSSES = ("mse", "gaussian_nll")
 MIN_VARIANCE = 1e-6  # added to the softplus variance (standardized target), as in [3]
+
+
+def use_deterministic_kernels():
+    """Make CUDA training repeatable. Runs at the start of every fit; CUBLAS_WORKSPACE_CONFIG
+    only takes effect if cuBLAS hasn't started yet, which holds for the scripts here. Any op
+    left without a deterministic version warns instead of failing."""
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+class AdaptiveAvgPool1d(nn.Module):
+    """torch.nn.AdaptiveAvgPool1d with a deterministic backward pass.
+
+    Same bins as torch (bin i covers floor(i * L / n) to ceil((i + 1) * L / n)), each averaged
+    by slicing. Torch's CUDA backward adds the gradients of overlapping bins atomically, in a
+    different order each run. It has no weights, so checkpoints are unchanged.
+    """
+
+    def __init__(self, output_size):
+        super().__init__()
+        self.output_size = output_size
+
+    def forward(self, x):
+        n, length = self.output_size, x.shape[-1]
+        bins = [x[..., (i * length) // n : -(-(i + 1) * length // n)].mean(dim=-1) for i in range(n)]
+        return torch.stack(bins, dim=-1)
 
 
 class CycleLifeCNN(nn.Module):
@@ -48,7 +81,7 @@ class CycleLifeCNN(nn.Module):
                 nn.MaxPool1d(pool_size),
             ]
             width = channels
-        layers += [nn.AdaptiveAvgPool1d(pooled_length), nn.Flatten()]
+        layers += [AdaptiveAvgPool1d(pooled_length), nn.Flatten()]
         self.trunk = nn.Sequential(*layers)
         self.head = nn.Sequential(
             nn.Linear(width * pooled_length + n_scalar_features, hidden_units),
@@ -128,6 +161,7 @@ class CNNRegressor:
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
     def fit(self, curves, y, scalars=None):
+        use_deterministic_kernels()
         curves = _finite(curves, "curves", " (batch-1 curves are all-NaN at cycle 1; use ref >= 2)")
         y = _finite(y, "y")
         median = float(np.median(np.abs(curves)))

@@ -2,6 +2,10 @@
 
     python scripts/train_baselines.py                          # all windows, all models
     python scripts/train_baselines.py --feature-set full --windows 100 50
+
+The discharge and full sets read the summary discharge capacity QD. Its single-cycle
+logging glitches are replaced first (battery_ml.features.clean_qd), and the script lists
+every replaced value so the rule can be checked on the real data.
 """
 
 import argparse
@@ -12,7 +16,7 @@ import pandas as pd
 from battery_ml.config import load_config
 from battery_ml.data import SPLITS, load_cells, severson_splits
 from battery_ml.evaluation import score_point
-from battery_ml.features import FEATURE_SETS, build_feature_table
+from battery_ml.features import FEATURE_SETS, build_feature_table, qd_glitches
 from battery_ml.models import BASELINES, make_baseline
 
 
@@ -31,6 +35,12 @@ def main():
 
     cells = load_cells(cfg["paths"]["preprocessed_dir"] / cfg["data"]["output_file"])
     splits = severson_splits(cells)
+    if feature_set != "variance":
+        last = max(cfg["windows"][w]["last"] for w in windows)
+        glitches = qd_glitches(cells, last)
+        print(f"QD logging glitches replaced in cycles 1..{last} (features.clean_qd): {len(glitches)}")
+        if len(glitches):
+            print(glitches.round(4).to_string(index=False))
 
     scores, predictions = [], []
     for window in windows:
