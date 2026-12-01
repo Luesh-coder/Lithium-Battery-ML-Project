@@ -25,13 +25,27 @@ def interval_width(lower, upper):
     return float(np.mean(np.asarray(upper, float) - np.asarray(lower, float)))
 
 
+def interval_score(y_true, lower, upper, level):
+    """Mean interval (Winkler) score in cycles [4]; lower is better.
+
+    Each cell scores the interval width plus 2 / (1 - level) times how far its cycle life
+    falls outside. It is a proper score, so a narrower interval only scores better if
+    coverage holds.
+    """
+    y, lower, upper = (np.asarray(a, float) for a in (y_true, lower, upper))
+    miss = np.maximum(lower - y, 0) + np.maximum(y - upper, 0)
+    return float(np.mean(upper - lower + 2 / (1 - level) * miss))
+
+
 def score_point(y_true, y_pred):
     return {"rmse": rmse(y_true, y_pred), "mape": mape(y_true, y_pred)}
 
 
-def score_intervals(y_true, y_pred, lower, upper):
+def score_intervals(y_true, y_pred, lower, upper, level):
+    """Point scores plus coverage, mean width and interval score of the interval at `level`."""
     return {
         **score_point(y_true, y_pred),
         "coverage": interval_coverage(y_true, lower, upper),
         "width": interval_width(lower, upper),
+        "interval_score": interval_score(y_true, lower, upper, level),
     }

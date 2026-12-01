@@ -13,13 +13,16 @@ hyperparameter search. The predictive standard deviation includes the white nois
 intervals are for a new cell's cycle life, not only for the mean function.
 """
 
+import warnings
+
 import numpy as np
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, ConstantKernel, WhiteKernel
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .intervals import gaussian_interval
+from battery_ml.evaluation.calibration import gaussian_interval
 
 
 def make_kernel(n_features, params):
@@ -34,7 +37,9 @@ def make_kernel(n_features, params):
 def fit_gp(X, y, params, seed):
     """Fit the GP on standardized X; y is log10 cycle life when features.log_target is true.
 
-    The feature scaler is fit here as well, so pass the training cells only.
+    The feature scaler is fit here as well, so pass the training cells only. A length scale
+    that ends at its upper bound is ARD switching a feature off; that is expected and
+    kernel_summary reports it, so only that warning is silenced (noise at a bound still warns).
     """
     gp = GaussianProcessRegressor(
         kernel=make_kernel(np.shape(X)[1], params),
@@ -42,13 +47,24 @@ def fit_gp(X, y, params, seed):
         n_restarts_optimizer=params["n_restarts"],
         random_state=seed,
     )
-    return make_pipeline(StandardScaler(), gp).fit(X, y)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"The optimal value found for dimension \d+ of parameter k1__k2__length_scale is close "
+            r"to the specified upper bound",
+            category=ConvergenceWarning,
+        )
+        return make_pipeline(StandardScaler(), gp).fit(X, y)
+
+
+def predict_gaussian(model, X):
+    """Predictive (mu, sigma) per cell over the target (log10 cycle life by default)."""
+    return model.predict(X, return_std=True)
 
 
 def predict_interval(model, X, level, log_target=True):
     """Return (point, lower, upper) in cycles for a central interval at the given level."""
-    mean, std = model.predict(X, return_std=True)
-    return gaussian_interval(mean, std, level, log_target)
+    return gaussian_interval(*predict_gaussian(model, X), level, log_target)
 
 
 def kernel_summary(model, feature_names):

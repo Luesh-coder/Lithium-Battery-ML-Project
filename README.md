@@ -24,13 +24,16 @@ Severson et al. (2019). The full proposal is in [reports/proposal.pdf](reports/p
 │   ├── train_baselines.py      elastic net / random forest / gradient boosting
 │   ├── plot_baselines.py       result figures -> results/figures/
 │   ├── train_cnn.py            1D CNN on delta Q(V) curves (prototype)
-│   └── run_uncertainty.py      prediction intervals: Gaussian process (deep ensemble to implement)
+│   ├── run_uncertainty.py      prediction intervals: Gaussian process (deep ensemble to implement)
+│   ├── plot_uncertainty.py     interval scores table + calibration and interval figures
+│   └── diagnose_shift.py       which features shift in batch 3 and bias the GP
 ├── src/battery_ml/             importable package used by scripts and notebooks
 │   ├── config.py
 │   ├── data/                   loader.py (h5py reader + cleaning), splits.py
 │   ├── features/               severson.py (variance/discharge/full), curves.py
-│   ├── models/                 baselines.py, cnn.py, gaussian_process.py, deep_ensemble.py, intervals.py
-│   └── evaluation/             metrics.py (RMSE, MAPE, interval coverage/width), plots.py
+│   ├── models/                 baselines.py, cnn.py, gaussian_process.py, deep_ensemble.py
+│   └── evaluation/             metrics.py (RMSE, MAPE, coverage, width, interval score),
+│                               calibration.py (scores for Gaussian predictions), plots.py
 └── tests/                      pytest suite (runs on synthetic data, no download needed)
 ```
 
@@ -56,17 +59,20 @@ If PowerShell blocks `Activate.ps1`, run
 ## Setup (Google Colab)
 
 Open [`colab/colab_setup.ipynb`](colab/colab_setup.ipynb) in Colab (**File → Open notebook →
-GitHub**). Don't create a venv there. Colab's Python already has the GPU build of PyTorch and
+GitHub**) and choose a T4 GPU runtime (**Runtime → Change runtime type → T4 GPU**). Don't
+create a venv there. Colab's Python already has the GPU build of PyTorch and
 the other dependencies, so the notebook only runs `pip install -e .`.
 
-1. **Cell 1 (every session)** clones or pulls the repo, installs the package, and runs the tests.
+1. **Cell 1 (every session)** clones or pulls the repo, installs the package, checks for the
+   GPU, and runs the tests.
    Colab's disk is wiped when the runtime disconnects, so it also links `data/preprocessed/`
    and `results/` to `MyDrive/battery-ml/` on Google Drive.
 2. **Cell 2 (first session only)** downloads the raw data (8.3 GB) to the Colab disk and runs
    `scripts/preprocess.py`. Once `cells.pkl` is on Drive, it skips itself.
 3. **Cell 3** runs the baselines.
 4. **Cell 4** trains the 1D CNN.
-5. **Cell 5** fits the Gaussian process and scores its prediction intervals.
+5. **Cell 5** fits the Gaussian process, scores its prediction intervals, and plots their calibration.
+6. **Cell 6** finds which features shift in batch 3 and which of them bias the GP there.
 
 Edit code on your own machine and push. Cell 1 pulls the latest commit.
 
@@ -101,10 +107,24 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    python scripts/run_uncertainty.py --windows 100
    python scripts/run_uncertainty.py --windows 100 50 --feature-sets variance full
    ```
-   Scores (RMSE, MAPE, interval coverage and width) go to `results/metrics/gp_<feature-set>.csv`,
-   with per-cell intervals in `..._predictions.csv` and the fitted kernel in `..._kernel.csv`.
-   The settings are under `gaussian_process:` in `configs/default.yaml`. The deep ensemble
-   (`deep_ensemble.py`) is still a stub.
+   For every cell the GP predicts a Gaussian over log10 cycle life. `evaluation.score_gaussian`
+   scores it: RMSE and MAPE of the median; coverage, mean width and interval score [4] of the
+   95% interval; negative log-likelihood; and the mean and SD of the standardized residuals
+   (`z_mean` ≈ 0 and `z_sd` ≈ 1 when calibrated). Scores go to
+   `results/metrics/gp_<feature-set>.csv`, per-cell predictions (with `mu` and `sigma`) to
+   `..._predictions.csv`, and the fitted kernel to `..._kernel.csv`. The settings are under
+   `gaussian_process:` in `configs/default.yaml`. Compare the runs and plot calibration
+   curves and test-cell intervals (`results/figures/uncertainty_w100_*`) with:
+   ```powershell
+   python scripts/plot_uncertainty.py --window 100
+   ```
+   To see why a model is biased on batch 3, compare each feature's batch-3 values with the
+   training range and refit the GP leaving one feature out at a time:
+   ```powershell
+   python scripts/diagnose_shift.py --window 100 --feature-set full
+   ```
+   The deep ensemble (`deep_ensemble.py`) is still a stub. It will return the same Gaussian
+   (`predict_gaussian`), so `score_gaussian` scores both methods the same way.
 
 ## Mapping to the proposal
 
@@ -118,6 +138,7 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
 | 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml` | ready for baselines |
 | 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py`, `scripts/run_uncertainty.py` | GP ready; deep ensemble stub |
 | RMSE, MAPE, interval coverage and width | `evaluation/metrics.py` | ready |
+| Calibration: coverage curves, NLL, interval score [4] | `evaluation/calibration.py`, `scripts/plot_uncertainty.py` | ready |
 
 ## Notes
 
@@ -138,3 +159,6 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    with machine learning," *Nature*, vol. 578, pp. 397–402, 2020.
 3. B. Lakshminarayanan, A. Pritzel, C. Blundell, "Simple and scalable predictive
    uncertainty estimation using deep ensembles," *NeurIPS*, 2017.
+4. T. Gneiting and A. E. Raftery, "Strictly proper scoring rules, prediction, and
+   estimation," *Journal of the American Statistical Association*, vol. 102, no. 477,
+   pp. 359–378, 2007.

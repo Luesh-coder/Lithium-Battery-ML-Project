@@ -11,14 +11,16 @@ objects directly, so they don't depend on pyplot or a GUI backend.
 import math
 
 import matplotlib as mpl
+import numpy as np
 from matplotlib import patheffects
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, PathPatch
 from matplotlib.path import Path
-from matplotlib.ticker import MultipleLocator, StrMethodFormatter
+from matplotlib.ticker import FixedLocator, MultipleLocator, NullLocator, PercentFormatter, StrMethodFormatter
 
 from battery_ml.data import SPLITS
+from battery_ml.evaluation.calibration import coverage_curve
 
 SURFACE = "#fcfcfb"
 INK = "#0b0b0b"
@@ -35,6 +37,9 @@ MODEL_LABELS = {
     "gradient_boosting": "Gradient boosting",
 }
 METRIC_LABELS = {"rmse": "RMSE (cycles)", "mape": "MAPE (%)"}
+UNCERTAINTY_METHODS = {"gp": "GP", "deep_ensemble": "Deep ensemble"}
+CALIBRATION_LEVELS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95)
+TEST_SPLITS = ("primary_test", "secondary_test")
 
 # Elastic net at 100 cycles from [1], Table 1, per split (train, primary, secondary).
 # The primary test set includes b2c1, the cell that reaches 80% capacity after 148 cycles;
@@ -233,6 +238,147 @@ def plot_predicted_vs_observed(predictions, scores, title, outlier_ratio=2.5):
                 ax.set_xlabel("Observed cycle life")
 
     handles = _split_legend_handles(marker="o") + [Line2D([], [], color=INK_MUTED, lw=0.8, label="Perfect prediction")]
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
+    fig.suptitle(title, fontsize=11, fontweight="semibold")
+    return fig
+
+
+def uncertainty_label(model):
+    """Panel title for an uncertainty run: 'gp_full' -> 'GP, full features'."""
+    for method, label in UNCERTAINTY_METHODS.items():
+        if model == method:
+            return label
+        if model.startswith(f"{method}_"):
+            return f"{label}, {model[len(method) + 1:]} features"
+    return model
+
+
+def _panels(n, size):
+    """Up to 3 square panels per row with shared axes; returns (fig, axes, ncols)."""
+    ncols = min(n, 3)
+    nrows = math.ceil(n / ncols)
+    fig = Figure(figsize=(size * ncols, size * nrows + 0.9), layout="constrained")
+    axes = fig.subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False).ravel()
+    for ax in axes[n:]:
+        ax.set_visible(False)
+    return fig, axes[:n], ncols
+
+
+def _label_outer(axes, ncols, xlabel, ylabel):
+    for i, ax in enumerate(axes):
+        if i % ncols == 0:
+            ax.set_ylabel(ylabel)
+        if i >= len(axes) - ncols:
+            ax.set_xlabel(xlabel)
+
+
+def _label_cells(ax, cells, gap_pt=9):
+    """Label each cell's median by id, on the side away from its interval (right when the cell
+    outlived it). Labels on the same side that would overlap are pushed apart vertically."""
+    to_axes = ax.transData + ax.transAxes.inverted()  # depends only on the limits and scales
+    height_pt = ax.get_position().height * ax.figure.get_figheight() * 72
+    for right in (True, False):
+        side = cells[(cells["cycle_life"] > cells["upper"]) == right]
+        ys = [to_axes.transform((r["cycle_life"], r["predicted"]))[1] * height_pt for _, r in side.iterrows()]
+        placed = None
+        for (cell_id, row), y in sorted(zip(side.iterrows(), ys), key=lambda item: -item[1]):
+            target = y if placed is None else min(y, placed - gap_pt)
+            placed = target
+            ax.annotate(cell_id, (row["cycle_life"], row["predicted"]), xytext=(7 if right else -7, target - y),
+                        textcoords="offset points", ha="left" if right else "right", va="center", fontsize=7,
+                        color=INK_SECONDARY, zorder=7,
+                        path_effects=[patheffects.withStroke(linewidth=2.5, foreground=SURFACE)])
+
+
+def plot_calibration(predictions, title, log_target=True, levels=CALIBRATION_LEVELS):
+    """Observed vs nominal coverage of central intervals: a panel per model, a line per split.
+
+    `predictions` is the per-cell output of run_uncertainty.py for one window (it needs the
+    `mu` and `sigma` columns). A line below the diagonal means the intervals are too narrow.
+    """
+    models = list(dict.fromkeys(predictions["model"]))
+    fig, axes, ncols = _panels(len(models), 3.0)
+    ticks = (0, 0.25, 0.5, 0.75, 1)
+    for ax, model in zip(axes, models):
+        ax.plot([0, 1], [0, 1], color=INK_MUTED, lw=0.8, zorder=1)
+        cells = predictions[predictions["model"] == model]
+        for z, split in enumerate(SPLITS):
+            d = cells[cells["split"] == split]
+            observed = coverage_curve(d["cycle_life"], d["mu"], d["sigma"], levels, log_target)
+            ax.plot(levels, observed, color=SPLIT_COLORS[split], lw=1.5, marker="o", markersize=6,
+                    markeredgecolor=SURFACE, markeredgewidth=1.0, zorder=2 + z, clip_on=False)
+        ax.set(xlim=(0, 1), ylim=(0, 1), aspect="equal", xticks=ticks, yticks=ticks)
+        ax.set_title(uncertainty_label(model))
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    axes[0].text(0.97, 0.03, "Below the line:\nintervals too narrow", transform=axes[0].transAxes,
+                 ha="right", va="bottom", fontsize=7.5, color=INK_SECONDARY)
+    _label_outer(axes, ncols, "Nominal coverage", "Observed coverage")
+
+    handles = [
+        Line2D([], [], color=SPLIT_COLORS[s], lw=1.5, marker="o", markersize=6, markeredgecolor=SURFACE,
+               label=SPLIT_LABELS[s])
+        for s in SPLITS
+    ] + [Line2D([], [], color=INK_MUTED, lw=0.8, label="Perfect calibration")]
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
+    fig.suptitle(title, fontsize=11, fontweight="semibold")
+    return fig
+
+
+def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
+    """Median prediction and interval per test cell against observed cycle life, a panel per model.
+
+    `predictions` is the per-cell output of run_uncertainty.py for one window (indexed by cell
+    id). Training cells are left out: the model was fit to them. Both axes are logarithmic, so
+    an interval from a Gaussian in log10 space is symmetric about its median. Intervals that
+    miss the observed cycle life are drawn at full strength, and the `max_labels` that miss by
+    the largest factor are labeled by id.
+    """
+    models = list(dict.fromkeys(predictions["model"]))
+    test = predictions[predictions["split"].isin(splits)]
+    lo = 0.85 * min(test["cycle_life"].min(), test["lower"].min())
+    hi = 1.15 * max(test["cycle_life"].max(), test["upper"].max())
+    ticks = [t for t in (100, 200, 500, 1000, 2000, 5000, 10000, 20000) if lo <= t <= hi]
+    fig, axes, ncols = _panels(len(models), 3.3)
+    for ax, model in zip(axes, models):
+        ax.plot([lo, hi], [lo, hi], color=INK_MUTED, lw=0.8, zorder=1)
+        cells = test[test["model"] == model]
+        # factor by which the observed cycle life misses the interval (1 = inside)
+        miss = np.maximum(cells["lower"] / cells["cycle_life"], cells["cycle_life"] / cells["upper"]).clip(lower=1)
+        outside = miss > 1
+        for z, split in enumerate(splits):
+            in_split = cells["split"] == split
+            for missed, alpha, lw in ((False, 0.35, 1.0), (True, 1.0, 1.2)):
+                d = cells[in_split & (outside == missed)]
+                ax.vlines(d["cycle_life"], d["lower"], d["upper"], color=SPLIT_COLORS[split], lw=lw, alpha=alpha,
+                          zorder=2 + missed)
+            d = cells[in_split]
+            ax.scatter(d["cycle_life"], d["predicted"], s=0.7 * MARKER_SIZE, color=SPLIT_COLORS[split],
+                       edgecolors=SURFACE, linewidths=0.9, zorder=4 + z, clip_on=False)
+
+        ax.set(xscale="log", yscale="log", xlim=(lo, hi), ylim=(lo, hi), aspect="equal")
+        _label_cells(ax, cells.loc[miss[outside].nlargest(max_labels).index])
+        counts = ", ".join(
+            f"{SPLIT_LABELS[s].split()[0].lower()} {outside[cells['split'] == s].sum()}/{(cells['split'] == s).sum()}"
+            for s in splits
+        )
+        ax.text(0.04, 0.96, f"Outside interval: {counts}", transform=ax.transAxes, va="top", fontsize=7.5,
+                color=INK_SECONDARY)
+        ax.set_title(uncertainty_label(model))
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_major_locator(FixedLocator(ticks))
+            axis.set_minor_locator(NullLocator())
+            axis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+    _label_outer(axes, ncols, "Observed cycle life", "Predicted cycle life")
+
+    handles = [
+        Line2D([], [], color=SPLIT_COLORS[s], lw=1.0, marker="o", markersize=6, markeredgecolor=SURFACE,
+               label=f"{SPLIT_LABELS[s]} (median and interval)")
+        for s in splits
+    ] + [
+        Line2D([], [], color=INK_SECONDARY, lw=1.2, label="Missed interval (full strength)"),
+        Line2D([], [], color=INK_MUTED, lw=0.8, label="Perfect prediction"),
+    ]
     fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
     fig.suptitle(title, fontsize=11, fontweight="semibold")
     return fig

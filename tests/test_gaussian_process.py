@@ -1,12 +1,8 @@
 import numpy as np
 import pytest
 
-from battery_ml.evaluation import interval_coverage
-from battery_ml.models.gaussian_process import fit_gp, kernel_summary, predict_interval
-from battery_ml.models.intervals import gaussian_interval
-
-# Expected: the irrelevant feature's length scale goes to its upper bound (switched off).
-pytestmark = pytest.mark.filterwarnings("ignore:The optimal value found:sklearn.exceptions.ConvergenceWarning")
+from battery_ml.evaluation import gaussian_interval, interval_coverage
+from battery_ml.models.gaussian_process import fit_gp, kernel_summary, predict_gaussian, predict_interval
 
 PARAMS = {
     "ard": True,
@@ -34,24 +30,6 @@ def make_data(n, seed):
 def fitted():
     X, y_log = make_data(60, seed=0)
     return X, y_log, fit_gp(X, y_log, PARAMS, seed=0)
-
-
-def test_gaussian_interval_log_target():
-    point, lower, upper = gaussian_interval([3.0], [0.1], 0.95)
-    np.testing.assert_allclose(point, [1000.0])
-    np.testing.assert_allclose([lower[0], upper[0]], 10 ** (3 + 1.959964 * 0.1 * np.array([-1, 1])), rtol=1e-6)
-
-
-def test_gaussian_interval_cycle_target():
-    point, lower, upper = gaussian_interval([800.0], [50.0], 0.9, log_target=False)
-    np.testing.assert_allclose(point, [800.0])
-    np.testing.assert_allclose([lower[0], upper[0]], 800 + 1.644854 * 50 * np.array([-1, 1]), rtol=1e-6)
-
-
-@pytest.mark.parametrize("level", [0, 1, 95])
-def test_gaussian_interval_rejects_bad_level(level):
-    with pytest.raises(ValueError):
-        gaussian_interval([3.0], [0.1], level)
 
 
 def test_intervals_are_calibrated_on_new_cells(fitted):
@@ -86,3 +64,18 @@ def test_shared_length_scale_without_ard(fitted):
     summary = kernel_summary(model, ["signal", "irrelevant"])
     assert summary["length_scale[signal]"] == summary["length_scale[irrelevant]"]
     assert np.isfinite(summary["log_marginal_likelihood"])
+
+
+def test_interval_comes_from_predictive_gaussian(fitted):
+    X, _, model = fitted
+    mu, sigma = predict_gaussian(model, X[:5])
+    assert mu.shape == sigma.shape == (5,) and np.all(sigma > 0)
+    for got, expected in zip(predict_interval(model, X[:5], 0.9), gaussian_interval(mu, sigma, 0.9)):
+        np.testing.assert_allclose(got, expected)
+
+
+def test_switching_a_feature_off_does_not_warn(fitted, recwarn):
+    X, y_log, _ = fitted
+    model = fit_gp(X, y_log, {**PARAMS, "n_restarts": 0}, seed=0)
+    assert kernel_summary(model, ["signal", "irrelevant"])["length_scale[irrelevant]"] == pytest.approx(1000.0)
+    assert not any("length_scale" in str(w.message) for w in recwarn)

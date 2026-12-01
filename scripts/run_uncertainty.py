@@ -3,32 +3,54 @@
     python scripts/run_uncertainty.py                                # GP, every window and feature set
     python scripts/run_uncertainty.py --windows 100 --feature-sets variance full
 
-Each method is fit on the train split only and scored on all three splits with
-battery_ml.evaluation.score_intervals: RMSE and MAPE of the point prediction, and the
-coverage and mean width (in cycles) of the central interval at uncertainty.interval_level.
+Each method is fit on the train split only and predicts a Gaussian N(mu, sigma**2) over
+log10 cycle life for every cell. battery_ml.evaluation.score_gaussian scores it on all
+three splits: RMSE and MAPE of the median; coverage, mean width (cycles) and interval score
+of the central interval at uncertainty.interval_level; NLL; and the mean and SD of the
+standardized residuals z (bias and calibration of the spread).
 
 Outputs, with <name> = gp_<feature set>:
-    results/metrics/<name>.csv              window, model, split, rmse, mape, coverage, width
-    results/metrics/<name>_predictions.csv  per-cell prediction and interval bounds, in cycles
+    results/metrics/<name>.csv              window, model, split, rmse, mape, coverage, width,
+                                            interval_score, nll, z_mean, z_sd
+    results/metrics/<name>_predictions.csv  per cell: median and interval in cycles, mu and sigma
     results/metrics/<name>_kernel.csv       fitted GP hyperparameters per window
 
-The deep ensemble (battery_ml.models.deep_ensemble) is not implemented yet.
+Plot them with scripts/plot_uncertainty.py. The deep ensemble
+(battery_ml.models.deep_ensemble) is not implemented yet.
 """
 
 import argparse
-import warnings
 
 import numpy as np
 import pandas as pd
-from sklearn.exceptions import ConvergenceWarning
 
 from battery_ml.config import load_config
 from battery_ml.data import SPLITS, load_cells, severson_splits
-from battery_ml.evaluation import score_intervals
+from battery_ml.evaluation import gaussian_interval, score_gaussian
 from battery_ml.features import FEATURE_SETS, build_feature_table
-from battery_ml.models.gaussian_process import fit_gp, kernel_summary, predict_interval
+from battery_ml.models.gaussian_process import fit_gp, kernel_summary, predict_gaussian
 
 METHODS = ("gp", "deep_ensemble")
+SCORE_COLUMNS = ["rmse", "coverage", "width", "interval_score", "nll", "z_mean", "z_sd"]
+
+
+def gaussian_predictions(window, name, split, y, mu, sigma, level, log_target):
+    """Per-cell rows: cycle life, median and interval in cycles, and the Gaussian itself."""
+    point, lower, upper = gaussian_interval(mu, sigma, level, log_target)
+    return pd.DataFrame(
+        {
+            "window": window,
+            "model": name,
+            "split": split,
+            "cycle_life": y,
+            "predicted": point,
+            "lower": lower,
+            "upper": upper,
+            "mu": mu,
+            "sigma": sigma,
+        },
+        index=y.index,
+    )
 
 
 def run_gp(cfg, cells, splits, feature_set, windows):
@@ -47,22 +69,11 @@ def run_gp(cfg, cells, splits, feature_set, windows):
         kernels.append({"window": window, **kernel_summary(model, X_train.columns)})
 
         for split, (X, y) in data.items():
-            point, lower, upper = predict_interval(model, X, level, log_target)
-            scores.append({"window": window, "model": name, "split": split, **score_intervals(y, point, lower, upper)})
-            predictions.append(
-                pd.DataFrame(
-                    {
-                        "window": window,
-                        "model": name,
-                        "split": split,
-                        "cycle_life": y,
-                        "predicted": point,
-                        "lower": lower,
-                        "upper": upper,
-                    },
-                    index=X.index,
-                )
+            mu, sigma = predict_gaussian(model, X)
+            scores.append(
+                {"window": window, "model": name, "split": split, **score_gaussian(y, mu, sigma, level, log_target)}
             )
+            predictions.append(gaussian_predictions(window, name, split, y, mu, sigma, level, log_target))
     return name, pd.DataFrame(scores), pd.concat(predictions).rename_axis("cell_id"), pd.DataFrame(kernels)
 
 
@@ -81,13 +92,6 @@ def main():
     args = parser.parse_args()
     if "deep_ensemble" in args.methods:
         raise NotImplementedError("the deep ensemble is not implemented yet; run with --methods gp")
-    # A length scale at its upper bound is ARD switching a feature off. That is expected and
-    # shows in the kernel table, so only that warning is silenced (noise at a bound still warns).
-    warnings.filterwarnings(
-        "ignore",
-        message=r"The optimal value found for dimension \d+ of parameter k1__k2__length_scale is close to the specified upper",
-        category=ConvergenceWarning,
-    )
 
     cfg = load_config(args.config)
     windows = args.windows or list(cfg["windows"])
@@ -105,9 +109,9 @@ def main():
         predictions.to_csv(out_dir / f"{name}_predictions.csv")
         kernels.to_csv(out_dir / f"{name}_kernel.csv", index=False)
 
-        table = scores.pivot_table(index="window", columns="split", values=["rmse", "coverage", "width"])
-        print(f"\n{name}  (RMSE and width in cycles; coverage of the {level:.0%} interval)")
-        print(table.round(2).sort_index(ascending=False).to_string())
+        table = scores.set_index(["window", "split"])[SCORE_COLUMNS].sort_index(ascending=[False, True])
+        print(f"\n{name}  (RMSE, width and interval score in cycles; {level:.0%} interval; NLL in nats)")
+        print(table.round(2).to_string())
         print(f"fitted kernel:\n{kernels.set_index('window').T.to_string(float_format='{:.3g}'.format)}")
 
 

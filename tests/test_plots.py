@@ -1,4 +1,5 @@
 import matplotlib as mpl
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -6,10 +7,14 @@ from battery_ml.data import SPLITS
 from battery_ml.evaluation.plots import (
     SEVERSON_TABLE1,
     STYLE,
+    plot_calibration,
+    plot_intervals,
     plot_metric_bars,
     plot_predicted_vs_observed,
     save_figure,
+    uncertainty_label,
 )
+from battery_ml.evaluation import gaussian_interval
 
 
 @pytest.fixture
@@ -44,3 +49,38 @@ def test_figures_render_and_save(results, tmp_path):
     for name in figures:
         assert (tmp_path / f"{name}.png").stat().st_size > 0
         assert (tmp_path / f"{name}.pdf").stat().st_size > 0
+
+
+@pytest.fixture
+def uncertainty_predictions():
+    """Per-cell output in the format written by run_uncertainty.py (with mu and sigma)."""
+    rng = np.random.default_rng(0)
+    frames = []
+    for model, sigma in (("gp_variance", 0.08), ("gp_full", 0.03)):
+        for split in SPLITS:
+            ids = pd.Index([f"{split}_{i}" for i in range(20)], name="cell_id")
+            mu = rng.uniform(2.5, 3.3, 20)
+            y = 10 ** (mu + 0.08 * rng.standard_normal(20))
+            point, lower, upper = gaussian_interval(mu, np.full(20, sigma), 0.95)
+            frames.append(pd.DataFrame({"window": 100, "model": model, "split": split, "cycle_life": y,
+                                        "predicted": point, "lower": lower, "upper": upper, "mu": mu,
+                                        "sigma": sigma}, index=ids))
+    return pd.concat(frames)
+
+
+def test_uncertainty_figures_render_and_save(uncertainty_predictions, tmp_path):
+    with mpl.rc_context(STYLE):
+        figures = {
+            "calibration": plot_calibration(uncertainty_predictions, "Calibration"),
+            "intervals": plot_intervals(uncertainty_predictions, "Intervals"),
+        }
+        for name, fig in figures.items():
+            save_figure(fig, tmp_path / name)
+    for name in figures:
+        assert (tmp_path / f"{name}.png").stat().st_size > 0
+
+
+def test_uncertainty_labels():
+    assert uncertainty_label("gp_full") == "GP, full features"
+    assert uncertainty_label("deep_ensemble_full") == "Deep ensemble, full features"
+    assert uncertainty_label("something_else") == "something_else"

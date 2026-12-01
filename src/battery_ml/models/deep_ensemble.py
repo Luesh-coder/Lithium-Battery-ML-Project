@@ -5,7 +5,9 @@ outputs a mean and a variance and is trained with the Gaussian negative log-like
 (torch.nn.GaussianNLLLoss). Combine the members as a uniform Gaussian mixture:
     mu  = mean_m(mu_m)
     var = mean_m(var_m + mu_m**2) - mu**2
-and turn (mu, sqrt(var)) into an interval in cycles with models.intervals.gaussian_interval.
+predict_gaussian returns (mu, sqrt(var)) over the target, exactly like the GP's, so both
+are scored by battery_ml.evaluation.score_gaussian and turned into intervals in cycles by
+battery_ml.evaluation.gaussian_interval.
 """
 
 
@@ -19,6 +21,6 @@ class DeepEnsemble:
     def fit(self, train_inputs, y_log, cfg):
         raise NotImplementedError
 
-    def predict_interval(self, inputs, level):
-        """Return (mean, lower, upper) in cycles."""
+    def predict_gaussian(self, inputs):
+        """Return the mixture's (mu, sigma) per cell over the target (log10 cycle life)."""
         raise NotImplementedError
