@@ -11,8 +11,11 @@ from battery_ml.evaluation.plots import (
     plot_intervals,
     plot_metric_bars,
     plot_predicted_vs_observed,
+    plot_reference_scan,
+    plot_scores_by_window,
     save_figure,
     uncertainty_label,
+    window_label,
 )
 from battery_ml.evaluation import gaussian_interval
 
@@ -85,3 +88,38 @@ def test_uncertainty_labels():
     assert uncertainty_label("deep_ensemble_full") == "Ensemble, curves + full"
     assert uncertainty_label("deep_ensemble_curves") == "Ensemble, curves only"
     assert uncertainty_label("something_else") == "something_else"
+
+
+def test_window_figures_render_and_save(tmp_path):
+    rng = np.random.default_rng(0)
+    scan = pd.DataFrame(
+        [{"window": w, "last": w, "ref": ref, "cv_rmse": 150 + (ref - w / 3) ** 2,
+          "excess_mse": (ref - w / 3) ** 2, "excess_se": 40.0, "r": -0.9}
+         for w in (100, 10) for ref in range(2, w)]
+    )
+    rows = []
+    for method in ("elastic_net", "gp", "deep_ensemble"):
+        for fs in ("variance", "full"):
+            for window in (100, 50, 20, 10):
+                for split in SPLITS:
+                    sd = 0.02 if method == "deep_ensemble" else np.nan
+                    rows.append({"method": method, "feature_set": fs, "window": window, "split": split,
+                                 "value": rng.uniform(0.8, 1.0), "sd": sd})
+    scores = pd.DataFrame(rows)
+    with mpl.rc_context(STYLE):
+        figures = {
+            "scan": plot_reference_scan(scan, {100: 10, 10: 2}, "Reference scan"),
+            "coverage": plot_scores_by_window(scores, "Coverage", "Coverage", reference=0.95, percent=True,
+                                              sd_label="SD over 3 runs"),
+            "one_window": plot_scores_by_window(scores[scores["window"] == 100], "RMSE", "RMSE (cycles)"),
+        }
+        for name, fig in figures.items():
+            save_figure(fig, tmp_path / name)
+    for name in figures:
+        assert (tmp_path / f"{name}.png").stat().st_size > 0
+
+
+def test_window_labels():
+    assert window_label("elastic_net", "full") == "Elastic net, full features"
+    assert window_label("gp", "variance") == "GP, variance features"
+    assert window_label("deep_ensemble", "discharge") == "Ensemble, curves + discharge"

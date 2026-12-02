@@ -17,7 +17,14 @@ from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, PathPatch
 from matplotlib.path import Path
-from matplotlib.ticker import FixedLocator, MultipleLocator, NullLocator, PercentFormatter, StrMethodFormatter
+from matplotlib.ticker import (
+    FixedLocator,
+    MaxNLocator,
+    MultipleLocator,
+    NullLocator,
+    PercentFormatter,
+    StrMethodFormatter,
+)
 
 from battery_ml.data import SPLITS
 from battery_ml.evaluation.calibration import coverage_curve
@@ -440,4 +447,132 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
     fig.draw_without_rendering()  # run the layout, so the labels are spaced on the final axes
     for ax, cells in to_label:
         _label_cells(ax, cells)
+    return fig
+
+
+def plot_reference_scan(scan, configured, title):
+    """Cross-validated RMSE of the variance model against the reference cycle, a panel per window
+    (fewest cycles first).
+
+    `scan` is the table written by scripts/choose_reference.py (window, last, ref, cv_rmse,
+    excess_mse, excess_se); `configured` maps window -> the ref in the config. Dots mark the
+    refs within one standard error of the lowest (excess_mse <= excess_se), and the chosen ref,
+    the earliest of them, is drawn large. The lowest point and the configured ref are marked
+    where they differ from the chosen one. The scan uses only the training cells, so it is drawn
+    in the train gray.
+    """
+    windows = sorted(dict.fromkeys(scan["window"]))
+    color = SPLIT_COLORS["train"]
+    fig = Figure(figsize=(2.8 * len(windows), 3.5), layout="constrained")
+    axes = fig.subplots(1, len(windows), sharey=True, squeeze=False)[0]
+    label = {"fontsize": 7.5, "color": INK_SECONDARY, "ha": "center", "textcoords": "offset points", "zorder": 6,
+             "path_effects": [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]}
+    ring = {"s": MARKER_SIZE, "facecolors": SURFACE, "linewidths": 1.2, "zorder": 4}
+    for ax, window in zip(axes, windows):
+        d = scan[scan["window"] == window].dropna(subset=["cv_rmse"]).sort_values("ref").set_index("ref")
+        ax.plot(d.index, d["cv_rmse"], color=color, lw=1.5, zorder=2)
+        within = d["excess_mse"] <= d["excess_se"]
+        ax.scatter(d.index[within], d.loc[within, "cv_rmse"], s=12, color=INK_SECONDARY, lw=0, zorder=3)
+        lowest, pick = d["cv_rmse"].idxmin(), d.index[within].min()
+        if lowest != pick:
+            ax.scatter(lowest, d.loc[lowest, "cv_rmse"], edgecolors=INK_SECONDARY, **ring)
+        ref = configured.get(window)
+        if ref is not None and ref != pick and ref in d.index:
+            ax.scatter(ref, d.loc[ref, "cv_rmse"], marker="D", edgecolors=INK, **{**ring, "s": 0.8 * MARKER_SIZE})
+            ax.annotate(f"config: {ref}", (ref, d.loc[ref, "cv_rmse"]), xytext=(0, 9), va="bottom", **label)
+        ax.scatter(pick, d.loc[pick, "cv_rmse"], s=MARKER_SIZE, color=INK, edgecolors=SURFACE, linewidths=1.0, zorder=5)
+        ax.annotate(f"ref {pick}", (pick, d.loc[pick, "cv_rmse"]), xytext=(0, -13), va="top", **label)
+
+        last = int(d["last"].iloc[0]) if "last" in d else window
+        ax.set_title(f"First {last} cycles")
+        ax.set_xlim(d.index.min() - 0.5, d.index.max() + 0.5)
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        ax.set_xlabel("Reference cycle")
+    lo, hi = scan["cv_rmse"].min(), scan["cv_rmse"].max()
+    axes[0].set_ylim(lo - 0.25 * (hi - lo), hi + 0.1 * (hi - lo))  # room for the "ref" label under the lowest points
+    axes[0].set_ylabel("CV RMSE (cycles)")
+    axes[0].yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+
+    handles = [
+        Line2D([], [], color=color, lw=1.5),
+        Line2D([], [], ls="", marker="o", markersize=4, markerfacecolor=INK_SECONDARY, markeredgewidth=0),
+        Line2D([], [], ls="", marker="o", markersize=7, markerfacecolor=INK, markeredgecolor=SURFACE),
+        Line2D([], [], ls="", marker="o", markersize=7, markerfacecolor=SURFACE, markeredgecolor=INK_SECONDARY),
+        Line2D([], [], ls="", marker="D", markersize=6, markerfacecolor=SURFACE, markeredgecolor=INK),
+    ]
+    labels = ["CV RMSE on the training cells", "Within 1 SE of the lowest", "Chosen: the earliest of those",
+              "Lowest CV RMSE", "Reference cycle in the config"]
+    fig.legend(handles, labels, loc="outside lower center", ncols=3)
+    fig.suptitle(title, fontsize=11, fontweight="semibold")
+    return fig
+
+
+WINDOW_METHODS = {"elastic_net": "Elastic net", "gp": "GP", "deep_ensemble": "Ensemble"}
+
+
+def window_label(method, feature_set):
+    """Panel title for one method on one feature set: 'Elastic net, full features',
+    'GP, full features', 'Ensemble, curves + full'."""
+    if method in UNCERTAINTY_METHODS:
+        return uncertainty_label(f"{method}_{feature_set}")
+    return f"{WINDOW_METHODS.get(method, method)}, {feature_set} features"
+
+
+def plot_scores_by_window(scores, title, ylabel, reference=None, percent=False, sd_label=None):
+    """One score against the number of cycles used: a row per method, a column per feature set,
+    a line per split.
+
+    `scores` has columns method, feature_set, window, split and value, plus an optional `sd`
+    drawn as error bars (the SD over the deep ensemble's repeats); `sd_label` names them in the
+    legend. `reference` draws a horizontal line, labeled with its value (e.g. the nominal
+    coverage). The x axis is logarithmic, with a tick at each window.
+    """
+    methods = list(dict.fromkeys(scores["method"]))
+    feature_sets = list(dict.fromkeys(scores["feature_set"]))
+    windows = sorted(set(scores["window"]))
+    fig = Figure(figsize=(3.0 * len(feature_sets), 2.5 * len(methods) + 0.9), layout="constrained")
+    grid = fig.subplots(len(methods), len(feature_sets), sharex=True, sharey=True, squeeze=False)
+    for r, method in enumerate(methods):
+        for c, fs in enumerate(feature_sets):
+            ax = grid[r, c]
+            d = scores[(scores["method"] == method) & (scores["feature_set"] == fs)]
+            if d.empty:
+                ax.set_visible(False)
+                continue
+            if reference is not None:
+                ax.axhline(reference, color=INK_MUTED, lw=0.8, zorder=1)
+            for z, split in enumerate(SPLITS):
+                s = d[d["split"] == split].sort_values("window")
+                if s.empty:
+                    continue
+                sd = s["sd"].to_numpy() if "sd" in s and s["sd"].notna().all() else None
+                ax.errorbar(s["window"], s["value"], yerr=sd, color=SPLIT_COLORS[split], lw=1.5, marker="o",
+                            markersize=6, markeredgecolor=SURFACE, markeredgewidth=1.0, elinewidth=1.0, capsize=2.5,
+                            zorder=2 + z, clip_on=False)
+            ax.set_title(window_label(method, fs))
+            ax.set_xscale("log")
+            ax.set_xlim(windows[0] / 1.3, windows[-1] * 1.3)
+            ax.xaxis.set_major_locator(FixedLocator(windows))
+            ax.xaxis.set_minor_locator(NullLocator())
+            ax.xaxis.set_major_formatter(StrMethodFormatter("{x:.0f}"))
+            if percent:  # ticks on whole percents (steps of 1, 2 or 5 points), so no 97.5% shows as "98%"
+                ax.yaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 5, 10], min_n_ticks=3))
+                ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+            elif scores["value"].abs().max() >= 1000:
+                ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+    _label_outer(grid, "Cycles used", ylabel)
+
+    handles = [
+        Line2D([], [], color=SPLIT_COLORS[s], lw=1.5, marker="o", markersize=6, markeredgecolor=SURFACE,
+               label=SPLIT_LABELS[s])
+        for s in SPLITS
+    ]
+    if reference is not None:
+        shown = f"{reference:.0%}" if percent else f"{reference:g}"
+        handles.append(Line2D([], [], color=INK_MUTED, lw=0.8, label=f"Nominal {shown}"))
+    if sd_label and "sd" in scores and scores["sd"].notna().any():
+        handles.append(Line2D([], [], color=INK_SECONDARY, ls="", marker="|", markersize=10, markeredgewidth=1.0,
+                              label=sd_label))
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
+    fig.suptitle(title, fontsize=11, fontweight="semibold")
     return fig

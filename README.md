@@ -21,16 +21,19 @@ Severson et al. (2019). The full proposal is in [reports/proposal.pdf](reports/p
 │   └── models/                 saved checkpoints
 ├── scripts/                    entry points, run in order
 │   ├── preprocess.py           raw .mat -> cleaned 124-cell dataset
+│   ├── choose_reference.py     each window's reference cycle, by CV on the training cells
 │   ├── train_baselines.py      elastic net / random forest / gradient boosting
 │   ├── plot_baselines.py       result figures -> results/figures/
 │   ├── train_cnn.py            1D CNN on delta Q(V) curves (prototype)
 │   ├── run_uncertainty.py      prediction intervals: Gaussian process and deep ensemble
 │   ├── plot_uncertainty.py     interval scores table + calibration and interval figures
+│   ├── plot_windows.py         every method's test scores against the number of cycles used
 │   └── diagnose_shift.py       which features shift in batch 3 and bias the GP
 ├── src/battery_ml/             importable package used by scripts and notebooks
 │   ├── config.py
 │   ├── data/                   loader.py (h5py reader + cleaning), splits.py
-│   ├── features/               severson.py (variance/discharge/full), curves.py
+│   ├── features/               severson.py (variance/discharge/full), curves.py,
+│   │                           reference.py (reference-cycle scan)
 │   ├── models/                 baselines.py, cnn.py, gaussian_process.py, deep_ensemble.py
 │   └── evaluation/             metrics.py (RMSE, MAPE, coverage, width, interval score),
 │                               calibration.py (scores for Gaussian predictions), plots.py
@@ -69,11 +72,14 @@ the other dependencies, so the notebook only runs `pip install -e .`.
    and `results/` to `MyDrive/battery-ml/` on Google Drive.
 2. **Cell 2 (first session only)** downloads the raw data (8.3 GB) to the Colab disk and runs
    `scripts/preprocess.py`. Once `cells.pkl` is on Drive, it skips itself.
-3. **Cell 3** runs the baselines.
-4. **Cell 4** trains the 1D CNN.
-5. **Cell 5** fits the Gaussian process, scores its prediction intervals, and plots their calibration.
+3. **Cell 3** chooses each window's reference cycle from the training cells, then runs the
+   baselines on every window.
+4. **Cell 4** trains the 1D CNN on every window.
+5. **Cell 5** fits the Gaussian process on every window, scores its prediction intervals, and
+   plots their calibration.
 6. **Cell 6** finds which features shift in batch 3 and which of them bias the GP there.
-7. **Cell 7** trains the deep ensembles on the GPU and plots them next to the GP.
+7. **Cell 7** trains the deep ensembles on the GPU, plots them next to the GP, and compares every
+   method across the 100 / 50 / 20 / 10-cycle windows.
 
 Edit code on your own machine and push. Cell 1 pulls the latest commit.
 
@@ -84,7 +90,19 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    ```powershell
    python scripts/preprocess.py
    ```
-3. **Baselines and the early-prediction study** (every window in the config):
+3. **Reference cycles.** Each window's features come from ΔQ(V) = Q_last(V) − Q_ref(V). [1]
+   uses ref = 10 for the 100-cycle window and has no rule for shorter ones, so choose those from
+   the training cells:
+   ```powershell
+   python scripts/choose_reference.py
+   ```
+   For each window it scores every ref in 2..last−1 by repeated 5-fold cross-validation
+   (`reference_selection:` in the config) of the one-feature variance model on the 41 training
+   cells. It picks the earliest ref within one standard error of the lowest CV error [5] (see
+   Notes). It prints the choice next to the ref in the config, writes
+   `results/metrics/reference_scan.csv` and `results/figures/reference_scan.{png,pdf}`, and
+   leaves the config alone: copy the refs you accept into `windows:`.
+4. **Baselines and the early-prediction study** (every window in the config):
    ```powershell
    python scripts/train_baselines.py --feature-set variance
    python scripts/train_baselines.py --feature-set full --windows 100 50
@@ -94,18 +112,18 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    ```powershell
    python scripts/plot_baselines.py --window 100
    ```
-4. **1D CNN** on ΔQ(V) curves, optionally with a Severson feature set in its dense head:
+5. **1D CNN** on ΔQ(V) curves, optionally with a Severson feature set in its dense head:
    ```powershell
-   python scripts/train_cnn.py --windows 100
+   python scripts/train_cnn.py
    python scripts/train_cnn.py --windows 100 --scalar-features full
    ```
    Scores go to `results/metrics/cnn.csv` (or `cnn_<feature-set>.csv`), with per-cell
    predictions, a per-epoch loss history, and checkpoints in `results/models/`. The
    settings are under `cnn:` in `configs/default.yaml`.
-5. **Uncertainty.** A Gaussian process on each Severson feature set, with 95% prediction
+6. **Uncertainty.** A Gaussian process on each Severson feature set, with 95% prediction
    intervals:
    ```powershell
-   python scripts/run_uncertainty.py --windows 100
+   python scripts/run_uncertainty.py
    python scripts/run_uncertainty.py --windows 100 50 --feature-sets variance full
    ```
    For every cell the GP predicts a Gaussian over log10 cycle life. `evaluation.score_gaussian`
@@ -129,7 +147,7 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    GP (`predict_gaussian`), so `score_gaussian` scores both the same way and
    `plot_uncertainty.py` puts them side by side, a row per method:
    ```powershell
-   python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble
+   python scripts/run_uncertainty.py --methods deep_ensemble
    python scripts/run_uncertainty.py --windows 100 --methods deep_ensemble --feature-sets none   # curves only
    ```
    It is trained `deep_ensemble.repeats` times (3) with different seeds. The first run fills
@@ -138,6 +156,13 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    (the noise the members expect) and `sigma_epistemic` (their disagreement).
    `..._members.csv` scores each member alone and `..._history.csv` has the NLL per epoch.
    The settings are under `deep_ensemble:` and `cnn:` in `configs/default.yaml`.
+
+   Compare the elastic net, the GP and the ensemble across the windows: test RMSE, interval
+   score, coverage and NLL against the number of cycles used, a row per method and a column per
+   feature set (`results/figures/windows_*`), with the SD over the ensemble's runs as error bars:
+   ```powershell
+   python scripts/plot_windows.py
+   ```
 
    To see why a model is biased on batch 3, compare each feature's batch-3 values with the
    training range and refit the GP leaving one feature, or one group of related features, out
@@ -156,7 +181,7 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
 | ΔQ(V) variance feature (plus discharge and full sets from [1]) | `features/severson.py` | ready |
 | 1. Elastic net, random forest, gradient boosting | `models/baselines.py`, `scripts/train_baselines.py` | ready |
 | 2. 1D CNN on Q(V) curves | `models/cnn.py`, `scripts/train_cnn.py` | prototype |
-| 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml` | ready for baselines |
+| 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml`, `scripts/choose_reference.py`, `scripts/plot_windows.py` | ready; reference cycles still to be set from the scan |
 | 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py`, `scripts/run_uncertainty.py` | ready |
 | RMSE, MAPE, interval coverage and width | `evaluation/metrics.py` | ready |
 | Calibration: coverage curves, NLL, interval score [4] | `evaluation/calibration.py`, `scripts/plot_uncertainty.py` | ready |
@@ -180,8 +205,17 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
   network on the same GPU and software. The deep ensemble is trained 3 times with different
   seeds (`deep_ensemble.repeats`), and `deep_ensemble_<set>_repeats.csv` gives the
   run-to-run spread of its scores.
-- **Shorter windows.** The reference cycles for the 50, 20, and 10-cycle windows in
-  `configs/default.yaml` are placeholders. Choose and justify them in the report.
+- **Reference cycles (a choice [1] doesn't make).** The 100-cycle window keeps ref = 10 from
+  [1], so its results stay comparable with Table 1 of [1]. For the 50, 20 and 10-cycle windows,
+  `scripts/choose_reference.py` picks ref from the training cells only, so no test data enters
+  the choice. The variance model's CV error is flat over wide ranges of ref, where its lowest
+  point is decided by noise, so the scan uses the one-standard-error rule [5]: the earliest ref
+  whose CV error is within one standard error of the lowest. [5] takes the simplest model within
+  one SE. Here the tie-break is the earliest ref, which leaves the most cycles of fade between
+  the two curves. Every ref is scored on the same folds, so the standard error is that of the
+  paired, per-cell difference from the lowest ref. Cycle 1 is never a candidate, because its
+  Q(V) curve is missing in batch 1. Until the scan runs on the real data, the refs in the config
+  for those windows are placeholders.
 
 ## References
 
@@ -194,3 +228,5 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
 4. T. Gneiting and A. E. Raftery, "Strictly proper scoring rules, prediction, and
    estimation," *Journal of the American Statistical Association*, vol. 102, no. 477,
    pp. 359–378, 2007.
+5. T. Hastie, R. Tibshirani, J. Friedman, *The Elements of Statistical Learning*, 2nd ed.,
+   Springer, 2009, Sec. 7.10 (cross-validation and the one-standard-error rule).
