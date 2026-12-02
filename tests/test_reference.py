@@ -3,7 +3,14 @@ import pandas as pd
 import pytest
 
 from battery_ml.data.loader import N_VOLTAGE_POINTS
-from battery_ml.features import best_reference, lowest_reference, reference_candidates, scan_reference, within_one_se
+from battery_ml.features import (
+    best_reference,
+    constant_cv_rmse,
+    lowest_reference,
+    reference_candidates,
+    scan_reference,
+    within_one_se,
+)
 from conftest import make_cell
 
 
@@ -34,7 +41,7 @@ def test_candidates_start_after_cycle_1():
 
 def test_scan_scores_every_candidate(cells):
     scan = scan_reference(cells, list(cells), last=20, n_splits=4, n_repeats=3, seed=1)
-    assert list(scan.columns) == ["ref", "cv_rmse", "excess_mse", "excess_se", "r"]
+    assert list(scan.columns) == ["ref", "cv_rmse", "excess_mse", "excess_se", "cv_rmse_cycles", "r"]
     assert scan["ref"].tolist() == list(range(2, 20))
     assert np.isfinite(scan.to_numpy()).all()
     lowest = scan.set_index("ref").loc[lowest_reference(scan)]
@@ -49,8 +56,26 @@ def test_scan_finds_the_planted_reference():
     scan = scan_reference(cells, list(cells), last=20, n_repeats=5)
     assert best_reference(scan) == 6
     best = scan.set_index("ref").loc[6]
-    assert best["cv_rmse"] < 1 and best["r"] == pytest.approx(-1, abs=1e-4)  # exact, up to float32
-    assert (scan.set_index("ref").drop(6)["cv_rmse"] > 20).all()
+    assert best["cv_rmse_cycles"] < 1 and best["r"] == pytest.approx(-1, abs=1e-4)  # exact, up to float32
+    assert (scan.set_index("ref").drop(6)["cv_rmse_cycles"] > 20).all()
+
+
+def test_scan_scores_on_the_model_scale():
+    cells = planted_cells(planted=6, last=20)
+    log = scan_reference(cells, list(cells), last=20, refs=[6, 9], n_repeats=2).set_index("ref")
+    assert (log["cv_rmse"] < 1).all() and log.loc[9, "cv_rmse_cycles"] > 20  # log10 cycle life vs cycles
+    raw = scan_reference(cells, list(cells), last=20, refs=[6, 9], n_repeats=2, log_target=False)
+    pd.testing.assert_series_equal(raw["cv_rmse"], raw["cv_rmse_cycles"], check_names=False)
+
+
+def test_constant_baseline():
+    cells = planted_cells(planted=6, last=20)
+    ids = list(cells)
+    constant = constant_cv_rmse(cells, ids, n_repeats=5)
+    life = np.log10([cells[c]["cycle_life"] for c in ids])
+    assert constant == pytest.approx(life.std() * np.sqrt(1 + 1 / 24), rel=0.15)  # 24 training cells per fold
+    scan = scan_reference(cells, ids, last=20, refs=[6], n_repeats=5)
+    assert scan["cv_rmse"].iloc[0] < constant
 
 
 def test_unusable_reference_is_never_chosen():

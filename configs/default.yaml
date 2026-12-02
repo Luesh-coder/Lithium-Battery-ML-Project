@@ -20,17 +20,19 @@ data:
 
 # Early-prediction study: delta Q(V) = Q_last(V) - Q_ref(V).
 # 100 -> (10, 100) is the setting from Severson et al., kept so results compare with their
-# Table 1. The shorter windows' refs are chosen by scripts/choose_reference.py from the
-# training cells only; until it has been run on the real data they are placeholders.
+# Table 1. The shorter windows' refs were chosen by scripts/choose_reference.py from the 41
+# training cells only (2026-12-02; CV RMSE in log10 cycle life 0.076 / 0.133 / 0.138, against
+# 0.166 for predicting the mean).
 windows:
   100: {ref: 10, last: 100}
-  50: {ref: 10, last: 50}
+  50: {ref: 21, last: 50}
   20: {ref: 5, last: 20}
-  10: {ref: 2, last: 10}
+  10: {ref: 9, last: 10}
 
 # scripts/choose_reference.py: each candidate ref (2..last-1) is scored by repeated K-fold CV
-# of the one-feature variance model on the training cells (the same folds for every ref). The
-# chosen ref is the earliest whose CV error is within one paired standard error of the lowest.
+# of the one-feature variance model on the training cells (the same folds for every ref), in
+# log10 cycle life. The chosen ref is the earliest whose CV error is within one paired standard
+# error of the lowest.
 reference_selection:
   n_splits: 5
   n_repeats: 20

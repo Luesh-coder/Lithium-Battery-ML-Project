@@ -98,10 +98,11 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
    ```
    For each window it scores every ref in 2..last−1 by repeated 5-fold cross-validation
    (`reference_selection:` in the config) of the one-feature variance model on the 41 training
-   cells. It picks the earliest ref within one standard error of the lowest CV error [5] (see
-   Notes). It prints the choice next to the ref in the config, writes
+   cells, in log10 cycle life. It picks the earliest ref within one standard error of the lowest
+   CV error [5] (see Notes). It prints the choice next to the ref in the config, writes
    `results/metrics/reference_scan.csv` and `results/figures/reference_scan.{png,pdf}`, and
-   leaves the config alone: copy the refs you accept into `windows:`.
+   leaves the config alone: copy the refs you accept into `windows:` (the config already holds
+   the ones it chose on the real data).
 4. **Baselines and the early-prediction study** (every window in the config):
    ```powershell
    python scripts/train_baselines.py --feature-set variance
@@ -181,7 +182,7 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
 | ΔQ(V) variance feature (plus discharge and full sets from [1]) | `features/severson.py` | ready |
 | 1. Elastic net, random forest, gradient boosting | `models/baselines.py`, `scripts/train_baselines.py` | ready |
 | 2. 1D CNN on Q(V) curves | `models/cnn.py`, `scripts/train_cnn.py` | prototype |
-| 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml`, `scripts/choose_reference.py`, `scripts/plot_windows.py` | ready; reference cycles still to be set from the scan |
+| 3. Early prediction with 100 / 50 / 20 / 10 cycles | `windows:` in `configs/default.yaml`, `scripts/choose_reference.py`, `scripts/plot_windows.py` | ready; reference cycles chosen on the training cells |
 | 4. Gaussian process vs deep ensembles | `models/gaussian_process.py`, `models/deep_ensemble.py`, `scripts/run_uncertainty.py` | ready |
 | RMSE, MAPE, interval coverage and width | `evaluation/metrics.py` | ready |
 | Calibration: coverage curves, NLL, interval score [4] | `evaluation/calibration.py`, `scripts/plot_uncertainty.py` | ready |
@@ -214,8 +215,24 @@ Edit code on your own machine and push. Cell 1 pulls the latest commit.
   one SE. Here the tie-break is the earliest ref, which leaves the most cycles of fade between
   the two curves. Every ref is scored on the same folds, so the standard error is that of the
   paired, per-cell difference from the lowest ref. Cycle 1 is never a candidate, because its
-  Q(V) curve is missing in batch 1. Until the scan runs on the real data, the refs in the config
-  for those windows are placeholders.
+  Q(V) curve is missing in batch 1.
+
+  The CV error is measured in log10 cycle life, the scale the model is fit on (and the one the
+  elastic net's own CV uses). In cycles, the longest-lived training cell (b1c1, 2160 cycles)
+  carries 40–80% of the squared error at most refs. The paired standard error then breaks: a
+  ref whose extra error comes from one cell has mean and standard error equal, so it passes the
+  rule however large that error is. A first scan in cycles picked ref 27 for the 100-cycle
+  window (CV RMSE 130 cycles) over ref 10 (108) for that reason.
+
+  Chosen refs (CV RMSE in log10 cycle life; predicting the mean scores 0.166): 50 cycles ref 21
+  (0.076), 20 cycles ref 5 (0.133), 10 cycles ref 9 (0.138). At 20 and 10 cycles the variance
+  feature carries little information. At 100 cycles the scan would pick ref 18 (0.062, against
+  0.072 for ref 10).
+- **Corrupt Q(V) curves.** A few interpolated discharge curves are logging errors, tens of Ah
+  away from the neighbouring cycles (capacity is about 1.1 Ah): b1c3 and b1c4 at cycle 12,
+  b1c20 and b1c21 at cycle 13, and b1c36 at cycle 73 (1.5 Ah). The typical cycle-to-cycle
+  difference is 0.002 Ah. Every model reads only the curves at a window's ref and last cycle,
+  and no configured window uses these cycles; the reference scan shows them as spikes.
 
 ## References
 

@@ -450,7 +450,7 @@ def plot_intervals(predictions, title, splits=TEST_SPLITS, max_labels=5):
     return fig
 
 
-def plot_reference_scan(scan, configured, title):
+def plot_reference_scan(scan, configured, title, ylabel="CV RMSE", constant=None):
     """Cross-validated RMSE of the variance model against the reference cycle, a panel per window
     (fewest cycles first).
 
@@ -458,8 +458,10 @@ def plot_reference_scan(scan, configured, title):
     excess_mse, excess_se); `configured` maps window -> the ref in the config. Dots mark the
     refs within one standard error of the lowest (excess_mse <= excess_se), and the chosen ref,
     the earliest of them, is drawn large. The lowest point and the configured ref are marked
-    where they differ from the chosen one. The scan uses only the training cells, so it is drawn
-    in the train gray.
+    where they differ from the chosen one. `constant`, the CV RMSE of predicting the mean
+    (features.constant_cv_rmse), is drawn as a dashed line; the y axis then runs from 0 to a bit
+    above it, and refs off that scale are drawn as triangles on the top edge. The scan uses only
+    the training cells, so it is drawn in the train gray.
     """
     windows = sorted(dict.fromkeys(scan["window"]))
     color = SPLIT_COLORS["train"]
@@ -468,9 +470,22 @@ def plot_reference_scan(scan, configured, title):
     label = {"fontsize": 7.5, "color": INK_SECONDARY, "ha": "center", "textcoords": "offset points", "zorder": 6,
              "path_effects": [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]}
     ring = {"s": MARKER_SIZE, "facecolors": SURFACE, "linewidths": 1.2, "zorder": 4}
+    lo, hi = scan["cv_rmse"].min(), scan["cv_rmse"].max()
+    if constant is None:
+        bottom, top = lo - 0.25 * (hi - lo), hi + 0.1 * (hi - lo)  # room for the "ref" label under the lowest points
+    else:
+        bottom, top = 0, 1.3 * max(constant, lo)
+    off_scale = False
     for ax, window in zip(axes, windows):
         d = scan[scan["window"] == window].dropna(subset=["cv_rmse"]).sort_values("ref").set_index("ref")
         ax.plot(d.index, d["cv_rmse"], color=color, lw=1.5, zorder=2)
+        if constant is not None:
+            ax.axhline(constant, color=INK_MUTED, lw=1.0, ls=(0, (4, 3)), zorder=1)
+        above = d.index[d["cv_rmse"] > top]
+        if len(above):
+            off_scale = True
+            ax.scatter(above, np.full(len(above), top), marker="^", s=0.7 * MARKER_SIZE, color=color,
+                       edgecolors=SURFACE, linewidths=0.8, clip_on=False, zorder=4)
         within = d["excess_mse"] <= d["excess_se"]
         ax.scatter(d.index[within], d.loc[within, "cv_rmse"], s=12, color=INK_SECONDARY, lw=0, zorder=3)
         lowest, pick = d["cv_rmse"].idxmin(), d.index[within].min()
@@ -488,10 +503,8 @@ def plot_reference_scan(scan, configured, title):
         ax.set_xlim(d.index.min() - 0.5, d.index.max() + 0.5)
         ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
         ax.set_xlabel("Reference cycle")
-    lo, hi = scan["cv_rmse"].min(), scan["cv_rmse"].max()
-    axes[0].set_ylim(lo - 0.25 * (hi - lo), hi + 0.1 * (hi - lo))  # room for the "ref" label under the lowest points
-    axes[0].set_ylabel("CV RMSE (cycles)")
-    axes[0].yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+    axes[0].set_ylim(bottom, top)
+    axes[0].set_ylabel(ylabel)
 
     handles = [
         Line2D([], [], color=color, lw=1.5),
@@ -502,7 +515,13 @@ def plot_reference_scan(scan, configured, title):
     ]
     labels = ["CV RMSE on the training cells", "Within 1 SE of the lowest", "Chosen: the earliest of those",
               "Lowest CV RMSE", "Reference cycle in the config"]
-    fig.legend(handles, labels, loc="outside lower center", ncols=3)
+    if constant is not None:
+        handles.append(Line2D([], [], color=INK_MUTED, lw=1.0, ls=(0, (4, 3))))
+        labels.append("Predicting the mean (no feature)")
+    if off_scale:
+        handles.append(Line2D([], [], ls="", marker="^", markersize=6, markerfacecolor=color, markeredgecolor=SURFACE))
+        labels.append("Off the scale")
+    fig.legend(handles, labels, loc="outside lower center", ncols=4 if len(handles) > 6 else 3)
     fig.suptitle(title, fontsize=11, fontweight="semibold")
     return fig
 

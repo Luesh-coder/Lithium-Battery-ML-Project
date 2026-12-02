@@ -109,6 +109,7 @@ def test_window_figures_render_and_save(tmp_path):
     with mpl.rc_context(STYLE):
         figures = {
             "scan": plot_reference_scan(scan, {100: 10, 10: 2}, "Reference scan"),
+            "scan_with_constant": plot_reference_scan(scan, {100: 10, 10: 2}, "Reference scan", constant=200.0),
             "coverage": plot_scores_by_window(scores, "Coverage", "Coverage", reference=0.95, percent=True,
                                               sd_label="SD over 3 runs"),
             "one_window": plot_scores_by_window(scores[scores["window"] == 100], "RMSE", "RMSE (cycles)"),
